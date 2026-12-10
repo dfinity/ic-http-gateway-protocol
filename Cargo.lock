@@ -1491,7 +1491,7 @@ dependencies = [
  "ic-asset-certification",
  "ic-cdk",
  "ic-cdk-macros",
- "ic-certification",
+ "ic-certification 4.0.1",
  "ic-http-certification",
  "include_dir",
  "lazy_static",
@@ -1676,7 +1676,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "ic-certification",
+ "ic-certification 3.2.0",
  "ic-ed25519",
  "ic-transport-types 0.50.0",
  "ic-verify-bls-signature",
@@ -1705,25 +1705,25 @@ dependencies = [
 
 [[package]]
 name = "ic-asset-certification"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7103d40be94c91d33021066b9fc589c01ffdb171e76cf8789ab1abcc0acecd8c"
+checksum = "96eed4728f5b10ec133dd2e8ab195c38f2491c9a4e9ab73256f8613f2b344445"
 dependencies = [
  "globset",
  "http",
- "ic-certification",
+ "ic-certification 4.0.1",
  "ic-http-certification",
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "ic-cbor"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3deef16d1d03492439cfba19256e38a08159f38241acc738188ec11831781d71"
+checksum = "0b81f51e4a833519e66d723e655a683de87454bac40041d0496bf909eaef4952"
 dependencies = [
  "candid",
- "ic-certification",
+ "ic-certification 4.0.1",
  "leb128",
  "nom",
  "thiserror 1.0.69",
@@ -1771,18 +1771,17 @@ dependencies = [
 
 [[package]]
 name = "ic-certificate-verification"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8688b2b26aff1c19d41b63a8bedb15b77e1d2bb0a60979b39775e57380e0ee0b"
+checksum = "0fda34eb6cbc361ced93b379abb0a5af0ed34506d6fb30d6dcd9ffe28a5df4c5"
 dependencies = [
  "cached 0.54.0",
  "candid",
  "ic-cbor",
- "ic-certification",
+ "ic-certification 4.0.1",
  "ic-verify-bls-signature",
  "lazy_static",
  "leb128",
- "nom",
  "parking_lot",
  "sha2 0.10.9",
  "thiserror 1.0.69",
@@ -1793,6 +1792,18 @@ name = "ic-certification"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "754e3037360152de7e5f2bd0ccf51db8864b6a03c5a2b4ffc6a65286c0e2ffa7"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_bytes",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "ic-certification"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d41cabeea5bd5004599c306e77cca0c64c44d8a74416fdae54ea6262da804b19"
 dependencies = [
  "hex",
  "serde",
@@ -1830,14 +1841,14 @@ dependencies = [
 
 [[package]]
 name = "ic-http-certification"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "689c75307307b577220b7bade846123d62ef0a8fe536540267571c8e94825cf5"
+checksum = "3355e972897cf7a0c2a40321ed9d0dc48d8848f620335bec383dc8b8a4c32a02"
 dependencies = [
  "base64 0.22.1",
  "candid",
  "http",
- "ic-certification",
+ "ic-certification 4.0.1",
  "ic-representation-independent-hash",
  "serde",
  "serde_cbor",
@@ -1894,9 +1905,9 @@ dependencies = [
 
 [[package]]
 name = "ic-representation-independent-hash"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c80c46e399bcce51c531237e1111ced114dec295cff22b0996099a6168814b03"
+checksum = "f9a1247872c2a3945e4b836bd582bc84ad8908b625cc729f3ff1fe8491167a07"
 dependencies = [
  "leb128",
  "sha2 0.10.9",
@@ -1904,9 +1915,9 @@ dependencies = [
 
 [[package]]
 name = "ic-response-verification"
-version = "3.2.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa5209d42313a3245742f3c6ab557d2dfdcc9e66a0e8020f42fdbdb9aa731143"
+checksum = "74e85aaf32057b1c53e4af9cd76fcf0fa5cfaae93ec240119c5b1eea0ab4429b"
 dependencies = [
  "base64 0.22.1",
  "candid",
@@ -1915,7 +1926,7 @@ dependencies = [
  "http",
  "ic-cbor",
  "ic-certificate-verification",
- "ic-certification",
+ "ic-certification 4.0.1",
  "ic-http-certification",
  "ic-representation-independent-hash",
  "leb128",
@@ -1934,7 +1945,7 @@ checksum = "a2e7706e55836e8104c98149ec0796d20d5213fef972ac01b544657d410f1883"
 dependencies = [
  "candid",
  "hex",
- "ic-certification",
+ "ic-certification 3.2.0",
  "leb128",
  "serde",
  "serde_bytes",
@@ -1952,7 +1963,7 @@ checksum = "4f31cec637c74f6fffd45888acd32208100b8e2db6a1df31c64fe1df6c3f5044"
 dependencies = [
  "candid",
  "hex",
- "ic-certification",
+ "ic-certification 3.2.0",
  "leb128",
  "serde",
  "serde_bytes",
@@ -2714,7 +2725,7 @@ dependencies = [
  "candid",
  "flate2",
  "hex",
- "ic-certification",
+ "ic-certification 3.2.0",
  "ic-management-canister-types 0.5.0",
  "ic-transport-types 0.40.1",
  "reqwest 0.12.28",

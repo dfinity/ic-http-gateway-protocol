@@ -51,9 +51,9 @@ assert_matches = "1"
 rstest = "0.18"
 testcontainers = "0.23"
 
-ic-response-verification = ">=3.0.3, <4.0.0"
-ic-certification = ">=3.0.3, <4.0.0"
-ic-http-certification = ">=3.0.3, <4.0.0"
-ic-asset-certification = ">=3.0.3, <4.0.0"
+ic-response-verification = "4.0.1"
+ic-certification = "4.0.1"
+ic-http-certification = "4.0.1"
+ic-asset-certification = "4.0.1"
 
 ic-http-gateway-protocol = { path = "./packages/ic-http-gateway-protocol", version = "0.0.0-git" }
