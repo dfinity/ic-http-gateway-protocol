@@ -66,6 +66,13 @@ fn test_custom_assets_index_html() {
         "response does not contain 'ic-certificateexpression' header"
     );
 
+    utils::assert_certification_headers(
+        &response_headers,
+        "default_certification(ValidationArgs{certification:Certification{request_certification:RequestCertification{certified_request_headers:[],certified_query_parameters:[]},response_certification:ResponseCertification{response_header_exclusions:ResponseHeaderList{headers:[]}}}})",
+        "2dn3gwJJaHR0cF9leHBygwGDAYMBgwJAgwGDAkM8JD6DAlggZJ9uewyHp3ARNF6TYCkFV9lVfAPN4djMz0z02RPSrzeDAlgga8dO2hVesZdvhoPUG8f45bbp3QK0tR0Djcs/7jY3rGmDAlgghl1JussNBsC9Wrp75+HpN4sxuqhlZCjZjLQS9QLP7UWCA0CCBFggvTOmmMoM66Nb2JV/L/z17Brwig3re9v+ijA2cxVpoByCBFggCLaVUTMjhgNs5HbLBVCHd3ggh3yhf9w0bDEqrCae6MWCBFggU53hNiatiIA754PoKEC0d0l/NttgMRdtJpONJDpPPfKCBFggWOJ393trlhCgC3WB+pJI5WszdcZJQ4t8SY+kIAc0H6M=",
+        "2dn3g2lodHRwX2V4cHJgYzwkPg==",
+    );
+
     // remove certificate headers before checking the certified headers
     let certified_headers: Vec<(&str, &str)> = response_headers
         .iter()

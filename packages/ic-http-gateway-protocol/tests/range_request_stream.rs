@@ -513,6 +513,24 @@ fn test_range_request_yields_range_response(#[case] asset_name: &str) {
         "response does not contain 'ic-certificateexpression' header"
     );
 
+    let (expected_tree, expected_expr_path) = match asset_name {
+        TWO_CHUNKS_ASSET_NAME => (
+            "2dn3gwJJaHR0cF9leHBygwGCBFggSWTdPRFfFWgEKQZ+BiFZzAve7DKXnj01bQyTUXTk382DAYIEWCAKuglkxc0SjQBwDsuVb8pIGeVvpPjND9D8XiszPwHlE4MCVWxvbmdfYXNzZXRfdHdvX2NodW5rc4MCQzwkPoMBgwJYIBW6q0uAQ9Nk6Yz3g0GFio3+Dpdp+JJBoFicYCF6c3PMgwJYILO2oX66BdE18jRA1RsVXQX+ZrKlZw/yN1HKGx1BTidrgwJYIJ00HiZ+lGXL+N1vhJKq9Uum0jdi11nuHs8wHrV4GMJuggNAggRYIOBaMemWvoN9j9HzRbCnwx8cc8fHfDMkULjthLiYoiAG",
+            "2dn3g2lodHRwX2V4cHJ1bG9uZ19hc3NldF90d29fY2h1bmtzYzwkPg==",
+        ),
+        SIX_CHUNKS_ASSET_NAME => (
+            "2dn3gwJJaHR0cF9leHBygwGDAYIEWCB/EfnAfNGcfmwc3qpa87QAev5Hprf43RtI+uiCg8hro4MBggRYIENaPKkyU+Hxw4uhrGEI7APF3RCOG9nc8b0rOZhYNar6gwJVbG9uZ19hc3NldF9zaXhfY2h1bmtzgwJDPCQ+gwGDAlggFbqrS4BD02TpjPeDQYWKjf4Ol2n4kkGgWJxgIXpzc8yDAYIEWCBP0mGGE5av3XwpV7rypMEVdUZyIrW/OYDNXbD2oLuFooMBgwJYILO2oX66BdE18jRA1RsVXQX+ZrKlZw/yN1HKGx1BTidrgwJYIFLtT/+nW07IzVdaWsCeL70AmohY3deIr3ldj1BzhdlzggNAggRYIKFI1DZwmnmzAI/7BDRO0gfGlgk9BKdVgc/vWjq/BGUPggRYIH++JMclc4T1bc/7ULK/yhUl3Z7g9pvpBhc1cZ6I7Fv9ggRYIFjid/d7a5YQoAt1gfqSSOVrM3XGSUOLfEmPpCAHNB+j",
+            "2dn3g2lodHRwX2V4cHJ1bG9uZ19hc3NldF9zaXhfY2h1bmtzYzwkPg==",
+        ),
+        _ => panic!("no expected certification headers for {asset_name}"),
+    };
+    utils::assert_certification_headers(
+        &response_headers,
+        r#"default_certification(ValidationArgs{certification:Certification{request_certification:RequestCertification{certified_request_headers:["range"],certified_query_parameters:[]},response_certification:ResponseCertification{response_header_exclusions:ResponseHeaderList{headers:[]}}}})"#,
+        expected_tree,
+        expected_expr_path,
+    );
+
     // remove certificate headers before checking the certified headers
     let certified_headers: Vec<(&str, &str)> = response_headers
         .iter()
