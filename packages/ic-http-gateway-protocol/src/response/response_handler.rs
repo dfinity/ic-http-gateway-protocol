@@ -296,7 +296,8 @@ fn get_content_range_header_str(
     match (values.next(), values.next()) {
         (Some(value), None) => Ok(value),
         (None, _) => Err(AgentError::InvalidHttpResponse(
-            "missing Content-Range header in 206 response".to_string(),
+            "missing Content-Range header in 206 response, or it is not covered by response verification"
+                .to_string(),
         )),
         // Certification does not cover the order of headers, so the range would be ambiguous.
         (Some(_), Some(_)) => Err(AgentError::InvalidHttpResponse(

@@ -965,7 +965,7 @@ mod tests {
                 );
                 assert_matches::assert_matches!(
                     &response.metadata.internal_error,
-                    Some(e) if e.to_string().contains("missing Content-Range header")
+                    Some(e) if e.to_string().contains("not covered by response verification")
                 );
             }
         }
