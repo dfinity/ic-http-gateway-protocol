@@ -531,7 +531,18 @@ mod tests {
     #[tokio::test]
     async fn test_agent_error_response_is_plain_text() {
         let html = "<html><script>alert(1)</script></html>";
-        for reject_code in [RejectCode::DestinationInvalid, RejectCode::CanisterError] {
+        for (reject_code, status, prefix) in [
+            (
+                RejectCode::DestinationInvalid,
+                StatusCode::NOT_FOUND,
+                "Not Found: ",
+            ),
+            (
+                RejectCode::CanisterError,
+                StatusCode::BAD_GATEWAY,
+                "Replica Error: ",
+            ),
+        ] {
             let reject = RejectResponse {
                 reject_code,
                 reject_message: html.to_string(),
@@ -548,6 +559,7 @@ mod tests {
                 },
             ] {
                 let response = handle_agent_error(&error);
+                assert_eq!(response.status(), status);
                 assert_eq!(
                     response.headers()[http_header::CONTENT_TYPE],
                     "text/plain; charset=utf-8"
@@ -557,7 +569,7 @@ mod tests {
                     "nosniff"
                 );
                 let body = response.into_body().collect().await.unwrap().to_bytes();
-                assert!(!body.starts_with(html.as_bytes()));
+                assert!(body.starts_with(prefix.as_bytes()));
             }
         }
     }
