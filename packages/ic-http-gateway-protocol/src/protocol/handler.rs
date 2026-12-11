@@ -168,6 +168,32 @@ pub async fn process_request(
         agent_response
     };
 
+    // Only the update call reply itself is certified. Streaming callbacks are fetched with
+    // uncertified query calls, so they must not complete the body of an upgraded response
+    // unless verification is explicitly skipped.
+    if is_update_call
+        && !skip_verification
+        && matches!(
+            agent_response.streaming_strategy,
+            Some(StreamingStrategy::Callback(_))
+        )
+    {
+        let e = AgentError::InvalidHttpResponse(
+            "Streaming callbacks are not supported for responses to update calls".to_string(),
+        );
+        return HttpGatewayResponse {
+            canister_response: create_err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Response verification failed: {}", e),
+            ),
+            metadata: HttpGatewayResponseMetadata {
+                upgraded_to_update_call: true,
+                response_verification_version: None,
+                internal_error: Some(e.into()),
+            },
+        };
+    }
+
     // The streaming callback is taken from the response, which is not certified at this point,
     // so only allow callbacks to the canister that is being served.
     let response_body = match &agent_response.streaming_strategy {
@@ -199,7 +225,9 @@ pub async fn process_request(
         }
     };
 
-    // There is no need to verify the response if the request was upgraded to an update call.
+    // There is no need to verify the response if the request was upgraded to an update call,
+    // because the update call reply is certified and no streaming callbacks were made for it
+    // (see above) unless verification is skipped.
     let validation_info = if !is_update_call {
         // Streamed bodies are only verified if they can be collected within a limited number of
         // callbacks. Verifying longer streams would require to join all the chunks and this could
