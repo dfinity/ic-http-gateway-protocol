@@ -25,6 +25,18 @@ fn create_err_response(status_code: StatusCode, msg: &str) -> CanisterResponse {
     )));
     *response.status_mut() = status_code;
 
+    // Error messages can contain uncertified text (e.g. a query reject message),
+    // so make sure clients never interpret them as active content.
+    let headers = response.headers_mut();
+    headers.insert(
+        http_header::CONTENT_TYPE,
+        http_header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(
+        http_header::X_CONTENT_TYPE_OPTIONS,
+        http_header::HeaderValue::from_static("nosniff"),
+    );
+
     response
 }
 
@@ -425,7 +437,10 @@ fn handle_agent_error(error: &AgentError) -> CanisterResponse {
                     ..
                 },
             ..
-        } => create_err_response(StatusCode::NOT_FOUND, reject_message),
+        } => create_err_response(
+            StatusCode::NOT_FOUND,
+            &format!("Not Found: {}", reject_message),
+        ),
 
         // If the result is a Replica error, returns the 500 code and message. There is no information
         // leak here because a user could use `dfx` to get the same reply.
@@ -445,7 +460,10 @@ fn handle_agent_error(error: &AgentError) -> CanisterResponse {
                     ..
                 },
             ..
-        } => create_err_response(StatusCode::NOT_FOUND, reject_message),
+        } => create_err_response(
+            StatusCode::NOT_FOUND,
+            &format!("Not Found: {}", reject_message),
+        ),
 
         // If the result is a Replica error, returns the 500 code and message. There is no information
         // leak here because a user could use `dfx` to get the same reply.
@@ -508,5 +526,39 @@ mod tests {
                 .with_body(b"body".to_vec())
                 .build()
         );
+    }
+
+    #[tokio::test]
+    async fn test_agent_error_response_is_plain_text() {
+        let html = "<html><script>alert(1)</script></html>";
+        for reject_code in [RejectCode::DestinationInvalid, RejectCode::CanisterError] {
+            let reject = RejectResponse {
+                reject_code,
+                reject_message: html.to_string(),
+                error_code: None,
+            };
+            for error in [
+                AgentError::UncertifiedReject {
+                    reject: reject.clone(),
+                    operation: None,
+                },
+                AgentError::CertifiedReject {
+                    reject: reject.clone(),
+                    operation: None,
+                },
+            ] {
+                let response = handle_agent_error(&error);
+                assert_eq!(
+                    response.headers()[http_header::CONTENT_TYPE],
+                    "text/plain; charset=utf-8"
+                );
+                assert_eq!(
+                    response.headers()[http_header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert!(!body.starts_with(html.as_bytes()));
+            }
+        }
     }
 }
