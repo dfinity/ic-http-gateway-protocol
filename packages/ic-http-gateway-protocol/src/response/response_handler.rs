@@ -283,14 +283,32 @@ pub(crate) fn get_206_trusted_headers(
 fn get_content_range_header_str(
     response_headers: &Vec<HeaderField<'static>>,
 ) -> Result<String, AgentError> {
-    for HeaderField(name, value) in response_headers {
-        if name.eq_ignore_ascii_case(http::header::CONTENT_RANGE.as_ref()) {
-            return Ok(value.to_string());
-        }
+    let mut values = response_headers
+        .iter()
+        .filter(|HeaderField(name, _)| {
+            name.eq_ignore_ascii_case(http::header::CONTENT_RANGE.as_ref())
+        })
+        .map(|HeaderField(_, value)| value.to_string());
+    match (values.next(), values.next()) {
+        (Some(value), None) => Ok(value),
+        (None, _) => Err(AgentError::InvalidHttpResponse(
+            "missing Content-Range header in 206 response".to_string(),
+        )),
+        // Certification does not cover the order of headers, so the range would be ambiguous.
+        (Some(_), Some(_)) => Err(AgentError::InvalidHttpResponse(
+            "multiple Content-Range headers in 206 response".to_string(),
+        )),
     }
-    Err(AgentError::InvalidHttpResponse(
-        "missing Content-Range header in 206 response".to_string(),
-    ))
+}
+
+/// Returns whether the Content-Range header of a 206 response is covered by its verification.
+fn is_content_range_trusted(
+    response_headers: &Vec<HeaderField<'static>>,
+    verification_info: Option<&VerificationInfo>,
+) -> Result<bool, AgentError> {
+    let content_range = get_content_range_header_str(response_headers)?;
+    let trusted_headers = get_206_trusted_headers(response_headers, verification_info);
+    Ok(get_content_range_header_str(&trusted_headers).is_ok_and(|value| value == content_range))
 }
 
 fn get_content_range_values(
@@ -480,11 +498,7 @@ fn create_206_stream(
                 ))
             })?;
             // The Content-Range header used above must be covered by the verification of the chunk.
-            let trusted_headers =
-                get_206_trusted_headers(&agent_response.headers, verification_info.as_ref());
-            if get_content_range_header_str(&trusted_headers)?
-                != get_content_range_header_str(&agent_response.headers)?
-            {
+            if !is_content_range_trusted(&agent_response.headers, verification_info.as_ref())? {
                 return Err(AgentError::InvalidHttpResponse(format!(
                     "uncertified Content-Range header for a chunk starting at {}",
                     stream_state.fetched_length
@@ -852,6 +866,181 @@ mod tests {
             .expect("unexpected error in body stream")
             .to_bytes();
         assert_eq!(frames, Bytes::from_static(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn should_fail_get_content_range_values_with_multiple_content_range_headers() {
+        let headers = vec![
+            HeaderField(Cow::from("content-range"), Cow::from("bytes 0-2/3")),
+            HeaderField(Cow::from("Content-Range"), Cow::from("bytes 0-2/6")),
+        ];
+        let result = get_content_range_values(&headers, 0, 3);
+        assert_matches!(result, Err(e) if format!("{}", e).contains("multiple Content-Range headers"));
+    }
+
+    #[test]
+    fn should_check_that_content_range_header_is_trusted() {
+        let received_headers = content_range_headers("bytes 3-5/6");
+        // (verification info, expected result)
+        let inputs = [
+            // verification was skipped
+            (None, true),
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-range", "bytes 3-5/6")]),
+                )),
+                true,
+            ),
+            // the certified value differs from the received one
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-range", "bytes 0-5/6")]),
+                )),
+                false,
+            ),
+            // v1 certifies neither the status code nor the headers
+            (Some(verification_info(1, Some(vec![]))), false),
+            // v2, with certification skipped
+            (Some(verification_info(2, None)), false),
+            // v2, with the Content-Range header excluded from certification
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-type", "text/plain")]),
+                )),
+                false,
+            ),
+        ];
+        for (info, expected) in inputs {
+            let result = is_content_range_trusted(&received_headers, info.as_ref());
+            assert_matches!(result, Ok(trusted) if trusted == expected, "{info:?}");
+        }
+    }
+
+    mod continuation {
+        use super::*;
+        use candid::Encode;
+        use ic_agent::agent::HttpService;
+        use ic_utils::interfaces::http_request::HttpRequestStreamingCallback;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        /// A replica that answers every query with the same response, without a certificate.
+        #[derive(Debug)]
+        struct MockReplica {
+            response: Vec<u8>,
+            calls: AtomicUsize,
+        }
+
+        /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
+        fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
+            let mut cbor = vec![0xa2, 0x66];
+            cbor.extend_from_slice(b"status");
+            cbor.push(0x67);
+            cbor.extend_from_slice(b"replied");
+            cbor.push(0x65);
+            cbor.extend_from_slice(b"reply");
+            cbor.extend_from_slice(&[0xa1, 0x63]);
+            cbor.extend_from_slice(b"arg");
+            cbor.push(0x5a);
+            cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+            cbor.extend_from_slice(arg);
+            cbor
+        }
+
+        impl HttpService for MockReplica {
+            fn call<'a, 'async_trait>(
+                &'a self,
+                req: &'a (dyn Fn() -> Result<http::Request<Bytes>, AgentError> + Send + Sync),
+                _max_retries: usize,
+                _size_limit: Option<usize>,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<http::Response<Bytes>, AgentError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let request = req()?;
+                    assert!(request.uri().path().ends_with("/query"));
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(http::Response::new(Bytes::from(cbor_query_reply(
+                        &self.response,
+                    ))))
+                })
+            }
+        }
+
+        /// Streams an asset of 6 bytes whose first 3 bytes were already fetched, while the
+        /// replica answers the request for the remaining bytes with the given status code.
+        async fn stream_continuation(
+            status_code: u16,
+            skip_verification: bool,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            let replica = Arc::new(MockReplica {
+                response: Encode!(
+                    &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
+                        status_code,
+                        headers: vec![HeaderField("Content-Range".into(), "bytes 3-5/6".into())],
+                        body: vec![4, 5, 6],
+                        streaming_strategy: None,
+                        upgrade: None,
+                    }
+                )
+                .unwrap(),
+                calls: AtomicUsize::new(0),
+            });
+            let agent = Agent::builder()
+                .with_url("http://localhost")
+                .with_arc_http_middleware(replica.clone())
+                .with_verify_query_signatures(false)
+                .build()
+                .unwrap();
+            let stream_state = StreamState {
+                http_request: HttpRequest::get("/some_file").build(),
+                canister_id: Principal::from_slice(&[1, 2, 3, 4]),
+                total_length: 6,
+                fetched_length: 3,
+                skip_verification,
+            };
+            let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
+                .into_data_stream()
+                .collect::<Vec<_>>()
+                .await;
+            (chunks, replica.calls.load(Ordering::SeqCst))
+        }
+
+        #[tokio::test]
+        async fn should_stitch_continuation_if_verification_is_skipped() {
+            let (chunks, calls) = stream_continuation(206, true).await;
+
+            assert_matches!(&chunks[..], [Ok(first), Ok(second)]
+                if first[..] == [1, 2, 3] && second[..] == [4, 5, 6]);
+            assert_eq!(calls, 1);
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_unexpected_status_code() {
+            for skip_verification in [true, false] {
+                let (chunks, calls) = stream_continuation(200, skip_verification).await;
+
+                assert_matches!(&chunks[..], [Ok(first), Err(e)]
+                    if first[..] == [1, 2, 3]
+                        && e.to_string().contains("unexpected status code 200"));
+                assert_eq!(calls, 1);
+            }
+        }
     }
 
     fn collect_frames(chunks: Vec<Result<Vec<u8>, AgentError>>) -> Vec<ResponseBodyStreamItem> {
