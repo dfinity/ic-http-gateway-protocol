@@ -1,15 +1,27 @@
 //! Certifies responses in tests, with certificates signed by a test root key.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use candid::Principal;
+use bytes::Bytes;
+use candid::{Encode, Principal};
+use ic_agent::{agent::HttpService, Agent, AgentError};
 use ic_certification::{fork, labeled, leaf, Certificate, HashTree};
 use ic_http_certification::{
     utils::add_v2_certificate_header, DefaultCelExpression, HttpCertification,
     HttpCertificationPath, HttpCertificationTree, HttpCertificationTreeEntry, HttpRequest,
     HttpResponse, CERTIFICATE_EXPRESSION_HEADER_NAME, CERTIFICATE_HEADER_NAME,
 };
+use ic_utils::interfaces::http_request::{
+    HeaderField, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
+};
 use ic_verify_bls_signature::PrivateKey;
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The DER prefix of a BLS12-381 root public key.
@@ -120,5 +132,101 @@ impl TestCertifier {
         let witness = tree.witness(&entry, request.url()).unwrap();
         let certificate = self.certificate(tree.root_hash());
         add_v2_certificate_header(&certificate, response, &witness, &path.to_expr_path());
+    }
+}
+
+/// Encodes the response as the canister's reply to `http_request`.
+pub(crate) fn encode_http_response(response: &HttpResponse) -> Vec<u8> {
+    Encode!(
+        &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
+            status_code: response.status_code().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .map(|(name, value)| HeaderField(name.clone().into(), value.clone().into()))
+                .collect(),
+            body: response.body().to_vec(),
+            streaming_strategy: None,
+            upgrade: None,
+        }
+    )
+    .unwrap()
+}
+
+type Reply = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// A replica that answers every query, without signing it, with the candid-encoded reply that
+/// `reply` returns for the CBOR-encoded query.
+pub(crate) struct MockReplica {
+    reply: Reply,
+    pub(crate) calls: AtomicUsize,
+}
+
+impl MockReplica {
+    pub(crate) fn new(reply: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Box::new(reply),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    /// Returns an agent that sends its requests to this replica and verifies certificates
+    /// with `root_key`.
+    pub(crate) fn agent(self: &Arc<Self>, root_key: Vec<u8>) -> Agent {
+        let agent = Agent::builder()
+            .with_url("http://localhost")
+            .with_arc_http_middleware(self.clone())
+            .with_verify_query_signatures(false)
+            .build()
+            .unwrap();
+        agent.set_root_key(root_key);
+        agent
+    }
+}
+
+impl fmt::Debug for MockReplica {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockReplica").finish_non_exhaustive()
+    }
+}
+
+/// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
+fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
+    let mut cbor = vec![0xa2, 0x66];
+    cbor.extend_from_slice(b"status");
+    cbor.push(0x67);
+    cbor.extend_from_slice(b"replied");
+    cbor.push(0x65);
+    cbor.extend_from_slice(b"reply");
+    cbor.extend_from_slice(&[0xa1, 0x63]);
+    cbor.extend_from_slice(b"arg");
+    cbor.push(0x5a);
+    cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+    cbor.extend_from_slice(arg);
+    cbor
+}
+
+impl HttpService for MockReplica {
+    fn call<'a, 'async_trait>(
+        &'a self,
+        req: &'a (dyn Fn() -> Result<http::Request<Bytes>, AgentError> + Send + Sync),
+        _max_retries: usize,
+        _size_limit: Option<usize>,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<http::Response<Bytes>, AgentError>> + Send + 'async_trait>,
+    >
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let request = req()?;
+            assert!(request.uri().path().ends_with("/query"));
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(http::Response::new(Bytes::from(cbor_query_reply(&(self
+                .reply)(
+                request.body(),
+            )))))
+        })
     }
 }

@@ -151,7 +151,11 @@ struct StreamState<'a> {
     pub skip_verification: bool,
 }
 
-pub async fn get_206_stream_response_body_and_total_length(
+/// Turns the first chunk of a 206 response into a streaming body of the whole asset.
+///
+/// The first chunk must already be verified, and `response_headers` must only contain
+/// headers covered by its verification (see [get_206_trusted_headers]).
+pub(crate) async fn get_206_stream_response_body_and_total_length(
     agent: &Agent,
     http_request: HttpRequest<'static>,
     canister_id: Principal,
@@ -921,99 +925,65 @@ mod tests {
 
     mod continuation {
         use super::*;
-        use candid::Encode;
-        use ic_agent::agent::HttpService;
-        use ic_utils::interfaces::http_request::HttpRequestStreamingCallback;
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use ic_http_certification::{
+            DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
+        use std::sync::atomic::Ordering;
 
-        /// A replica that answers every query with the same response, without a certificate.
-        #[derive(Debug)]
-        struct MockReplica {
-            response: Vec<u8>,
-            calls: AtomicUsize,
-        }
+        const CONTENT_RANGE: &str = "bytes 3-5/6";
 
-        /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
-        fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
-            let mut cbor = vec![0xa2, 0x66];
-            cbor.extend_from_slice(b"status");
-            cbor.push(0x67);
-            cbor.extend_from_slice(b"replied");
-            cbor.push(0x65);
-            cbor.extend_from_slice(b"reply");
-            cbor.extend_from_slice(&[0xa1, 0x63]);
-            cbor.extend_from_slice(b"arg");
-            cbor.push(0x5a);
-            cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
-            cbor.extend_from_slice(arg);
-            cbor
-        }
-
-        impl HttpService for MockReplica {
-            fn call<'a, 'async_trait>(
-                &'a self,
-                req: &'a (dyn Fn() -> Result<http::Request<Bytes>, AgentError> + Send + Sync),
-                _max_retries: usize,
-                _size_limit: Option<usize>,
-            ) -> Pin<
-                Box<
-                    dyn Future<Output = Result<http::Response<Bytes>, AgentError>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'a: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async move {
-                    let request = req()?;
-                    assert!(request.uri().path().ends_with("/query"));
-                    self.calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(http::Response::new(Bytes::from(cbor_query_reply(
-                        &self.response,
-                    ))))
-                })
-            }
+        /// How the chunk that the replica returns is certified.
+        enum Certification {
+            None,
+            V1,
+            V2(DefaultResponseCertification<'static>),
+            V2Skip,
         }
 
         /// Streams an asset of 6 bytes whose first 3 bytes were already fetched, while the
-        /// replica answers the request for the remaining bytes with the given status code.
+        /// replica answers the request for the remaining bytes with the given chunk.
         async fn stream_continuation(
             status_code: u16,
+            certification: Certification,
             skip_verification: bool,
         ) -> (Vec<Result<Bytes, AgentError>>, usize) {
-            let replica = Arc::new(MockReplica {
-                response: Encode!(
-                    &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
-                        status_code,
-                        headers: vec![HeaderField("Content-Range".into(), "bytes 3-5/6".into())],
-                        body: vec![4, 5, 6],
-                        streaming_strategy: None,
-                        upgrade: None,
-                    }
-                )
-                .unwrap(),
-                calls: AtomicUsize::new(0),
-            });
-            let agent = Agent::builder()
-                .with_url("http://localhost")
-                .with_arc_http_middleware(replica.clone())
-                .with_verify_query_signatures(false)
-                .build()
-                .unwrap();
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::from_u16(status_code).unwrap())
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            match certification {
+                Certification::None => {}
+                Certification::V1 => certifier.certify_v1("/some_file", &mut chunk),
+                Certification::V2(response_certification) => {
+                    let cel_expr = DefaultCelBuilder::response_only_certification()
+                        .with_response_certification(response_certification)
+                        .build();
+                    let cel_expr = DefaultCelExpression::ResponseOnly(cel_expr);
+                    certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                }
+                Certification::V2Skip => {
+                    certifier.certify_v2(&request, &mut chunk, &DefaultCelExpression::Skip)
+                }
+            }
+            let chunk = encode_http_response(&chunk);
+            let replica = MockReplica::new(move |_| chunk.clone());
+
             let stream_state = StreamState {
-                http_request: HttpRequest::get("/some_file").build(),
-                canister_id: Principal::from_slice(&[1, 2, 3, 4]),
+                http_request: request,
+                canister_id,
                 total_length: 6,
                 fetched_length: 3,
                 skip_verification,
             };
+            let agent = replica.agent(certifier.root_key());
             let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
                 .into_data_stream()
                 .collect::<Vec<_>>()
@@ -1021,23 +991,68 @@ mod tests {
             (chunks, replica.calls.load(Ordering::SeqCst))
         }
 
+        fn assert_stitched(chunks: &[Result<Bytes, AgentError>]) {
+            assert_matches!(chunks, [Ok(first), Ok(second)]
+                if first[..] == [1, 2, 3] && second[..] == [4, 5, 6]);
+        }
+
+        fn assert_rejected(chunks: &[Result<Bytes, AgentError>], error: &str) {
+            assert_matches!(chunks, [Ok(first), Err(e)]
+                if first[..] == [1, 2, 3] && e.to_string().contains(error), "{chunks:?}");
+        }
+
         #[tokio::test]
         async fn should_stitch_continuation_if_verification_is_skipped() {
-            let (chunks, calls) = stream_continuation(206, true).await;
+            let (chunks, calls) = stream_continuation(206, Certification::None, true).await;
 
-            assert_matches!(&chunks[..], [Ok(first), Ok(second)]
-                if first[..] == [1, 2, 3] && second[..] == [4, 5, 6]);
+            assert_stitched(&chunks);
             assert_eq!(calls, 1);
+        }
+
+        #[tokio::test]
+        async fn should_stitch_continuation_with_certified_content_range_header() {
+            let certifications = [
+                DefaultResponseCertification::certified_response_headers(vec!["content-range"]),
+                DefaultResponseCertification::response_header_exclusions(vec![]),
+            ];
+            for response_certification in certifications {
+                let (chunks, calls) =
+                    stream_continuation(206, Certification::V2(response_certification), false)
+                        .await;
+
+                assert_stitched(&chunks);
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_uncertified_content_range_header() {
+            let certifications = [
+                // v1 certifies neither the status code nor the headers
+                Certification::V1,
+                Certification::V2Skip,
+                Certification::V2(DefaultResponseCertification::certified_response_headers(
+                    vec![],
+                )),
+                Certification::V2(DefaultResponseCertification::response_header_exclusions(
+                    vec!["content-range"],
+                )),
+            ];
+            for certification in certifications {
+                let (chunks, calls) = stream_continuation(206, certification, false).await;
+
+                assert_rejected(&chunks, "uncertified Content-Range header");
+                assert_eq!(calls, 1);
+            }
         }
 
         #[tokio::test]
         async fn should_reject_continuation_with_unexpected_status_code() {
             for skip_verification in [true, false] {
-                let (chunks, calls) = stream_continuation(200, skip_verification).await;
+                let (chunks, calls) =
+                    stream_continuation(200, Certification::None, skip_verification).await;
 
-                assert_matches!(&chunks[..], [Ok(first), Err(e)]
-                    if first[..] == [1, 2, 3]
-                        && e.to_string().contains("unexpected status code 200"));
+                assert_rejected(&chunks, "unexpected status code 200");
                 assert_eq!(calls, 1);
             }
         }
