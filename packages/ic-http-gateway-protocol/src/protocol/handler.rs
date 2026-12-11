@@ -553,8 +553,10 @@ mod tests {
 
     mod streaming {
         use super::*;
+        use crate::test_utils::TestCertifier;
         use candid::{Encode, Func};
         use ic_agent::agent::HttpService;
+        use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
         use ic_utils::interfaces::http_request::{
             CallbackStrategy, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
             StreamingCallbackHttpResponse,
@@ -568,8 +570,9 @@ mod tests {
         };
 
         const CALLBACK_METHOD: &str = "http_request_streaming_callback";
+        const INITIAL_BODY: &[u8] = b"uncertified";
 
-        /// A replica that answers every query without a certificate: `http_request` with a small
+        /// A replica that answers every query without signing it: `http_request` with a small
         /// response that uses a callback streaming strategy, and the callback with a new token
         /// for the first `callbacks_with_token` calls.
         #[derive(Debug)]
@@ -577,6 +580,8 @@ mod tests {
             callback_principal: Principal,
             callbacks_with_token: usize,
             callback_calls: AtomicUsize,
+            status_code: u16,
+            headers: Vec<(String, String)>,
         }
 
         impl MockReplica {
@@ -596,12 +601,16 @@ mod tests {
                 } else {
                     Encode!(
                         &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
-                            status_code: 302,
-                            headers: vec![HeaderField(
-                                "Location".into(),
-                                "https://evil.com".into()
-                            )],
-                            body: b"uncertified".to_vec(),
+                            status_code: self.status_code,
+                            headers: self
+                                .headers
+                                .iter()
+                                .map(|(name, value)| HeaderField(
+                                    name.clone().into(),
+                                    value.clone().into()
+                                ))
+                                .collect(),
+                            body: INITIAL_BODY.to_vec(),
                             streaming_strategy: Some(StreamingStrategy::Callback(
                                 CallbackStrategy {
                                     callback: HttpRequestStreamingCallback(
@@ -673,16 +682,56 @@ mod tests {
                 callback_principal,
                 callbacks_with_token,
                 callback_calls: AtomicUsize::new(0),
+                status_code: 302,
+                headers: vec![("Location".to_string(), "https://evil.com".to_string())],
             });
+            let response = send_request(&replica, canister_id, None, skip_verification).await;
+            (response, replica.callback_calls.load(Ordering::SeqCst))
+        }
+
+        async fn send_request(
+            replica: &Arc<MockReplica>,
+            canister_id: Principal,
+            root_key: Option<Vec<u8>>,
+            skip_verification: bool,
+        ) -> HttpGatewayResponse {
             let agent = Agent::builder()
                 .with_url("http://localhost")
                 .with_arc_http_middleware(replica.clone())
                 .with_verify_query_signatures(false)
                 .build()
                 .unwrap();
+            if let Some(root_key) = root_key {
+                agent.set_root_key(root_key);
+            }
             let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
 
-            let response = process_request(&agent, request, canister_id, skip_verification).await;
+            process_request(&agent, request, canister_id, skip_verification).await
+        }
+
+        /// Requests, with verification, a response whose initial body is certified with `certify`
+        /// and whose streamed body is too long to be verified.
+        async fn request_certified_streamed_response(
+            certify: impl FnOnce(&TestCertifier, &HttpRequest, &mut HttpResponse),
+        ) -> (HttpGatewayResponse, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(INITIAL_BODY)
+                .build();
+            certify(&certifier, &request, &mut response);
+
+            let replica = Arc::new(MockReplica {
+                callback_principal: canister_id,
+                callbacks_with_token: 5,
+                callback_calls: AtomicUsize::new(0),
+                status_code: 200,
+                headers: response.headers().to_vec(),
+            });
+            let response =
+                send_request(&replica, canister_id, Some(certifier.root_key()), false).await;
             (response, replica.callback_calls.load(Ordering::SeqCst))
         }
 
@@ -736,7 +785,56 @@ mod tests {
                 .await
                 .unwrap()
                 .to_bytes();
-            assert_eq!(body, Bytes::from_static(b"uncertified"));
+            assert_eq!(body, Bytes::from_static(INITIAL_BODY));
+        }
+
+        #[tokio::test]
+        async fn should_reject_certified_streamed_body_too_long_to_be_verified() {
+            for version in [1, 2] {
+                let (response, callback_calls) =
+                    request_certified_streamed_response(|certifier, request, response| {
+                        if version == 1 {
+                            certifier.certify_v1("/", response);
+                        } else {
+                            let cel_expr = DefaultCelBuilder::full_certification().build();
+                            certifier.certify_v2(
+                                request,
+                                response,
+                                &DefaultCelExpression::Full(cel_expr),
+                            );
+                        }
+                    })
+                    .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(e) if e.to_string().contains("too long to be verified"),
+                    "v{version}"
+                );
+                assert_eq!(callback_calls, 4);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_body_if_certification_is_skipped() {
+            let (response, _) =
+                request_certified_streamed_response(|certifier, request, response| {
+                    certifier.certify_v2(request, response, &DefaultCelExpression::Skip)
+                })
+                .await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(INITIAL_BODY));
         }
     }
 }
