@@ -1,9 +1,9 @@
 use super::validate;
 use crate::{
-    get_206_stream_response_body_and_total_length, get_body_and_streaming_body, AgentResponseAny,
-    CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
-    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
-    ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    get_206_stream_response_body_and_total_length, get_206_trusted_headers,
+    get_body_and_streaming_body, AgentResponseAny, CanisterRequest, CanisterResponse,
+    HttpGatewayError, HttpGatewayResponse, HttpGatewayResponseBody, HttpGatewayResponseMetadata,
+    HttpGatewayResult, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -392,12 +392,13 @@ pub async fn process_request(
     let response_body: HttpGatewayResponseBody = if status_code == 206 && !is_range_request {
         // We got only the first chunk, add a correct content-length-header,
         // and turn the response into a streaming response.
+        // Only a Content-Range header covered by the verification can be used for this.
         let (stream_response_body, content_length) =
             match get_206_stream_response_body_and_total_length(
                 agent,
                 http_request,
                 canister_id,
-                &agent_response.headers,
+                &get_206_trusted_headers(&agent_response.headers, validation_info.as_ref()),
                 response_body,
                 skip_verification,
             )
