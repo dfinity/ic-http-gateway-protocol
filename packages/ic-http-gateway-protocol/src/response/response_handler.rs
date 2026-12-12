@@ -299,6 +299,25 @@ fn get_content_range_values(
             str_value, body_length
         )));
     }
+    // Every byte of a chunk must be new: overlapping chunks would let the canister make the
+    // gateway fetch and verify a full chunk for every (possibly single) byte delivered.
+    if range_values.range_begin < fetched_length {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "chunk overlaps already fetched data: range_begin={} is smaller than expected begin={}",
+            range_values.range_begin, fetched_length
+        )));
+    }
+    // Every chunk except the last must be large enough for the total length to be reachable
+    // within the limit on the number of calls, otherwise the stream would be cut off anyway.
+    if range_values.range_end + 1 < range_values.total_length
+        && body_length.saturating_mul(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
+            < range_values.total_length
+    {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "chunk length={} is too small to fetch total_length={} within {} calls",
+            body_length, range_values.total_length, MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT
+        )));
+    }
     Ok(range_values)
 }
 
@@ -623,8 +642,9 @@ mod tests {
         let inputs = [
             ("bytes 0-9/1000", 0, 10),
             ("bytes 100-149/1000", 100, 50),
-            ("bytes 90-149/1000", 100, 60), // overlaps with the already fetched bytes
             ("bytes 999-999/1000", 999, 1),
+            ("bytes 0-0/1000", 0, 1), // just large enough to reach the total within the limit
+            ("bytes 4999-4999/5000", 4999, 1), // the last chunk may be small
         ];
         for (header, fetched_length, body_length) in inputs {
             let result = get_content_range_values(
@@ -659,6 +679,43 @@ mod tests {
                 body_length,
             );
             assert_matches!(result, Err(e) if format!("{}", e).contains("does not match body length"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_content_range_values_with_overlapping_chunk() {
+        // (Content-Range, fetched_length, body_length)
+        let inputs = [
+            ("bytes 90-149/1000", 100, 60),
+            ("bytes 0-100/1000", 100, 101),
+            // a maximum-size chunk that contributes a single new byte
+            ("bytes 0-1999999/1000000000", 1999999, 2000000),
+        ];
+        for (header, fetched_length, body_length) in inputs {
+            let result = get_content_range_values(
+                &content_range_headers(header),
+                fetched_length,
+                body_length,
+            );
+            assert_matches!(result, Err(e) if format!("{}", e).contains("chunk overlaps already fetched data"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_content_range_values_with_unreachable_total_length() {
+        // (Content-Range, fetched_length, body_length)
+        let inputs = [
+            ("bytes 0-0/1001", 0, 1),
+            ("bytes 100-100/1000000", 100, 1),
+            ("bytes 0-999/2000000", 0, 1000),
+        ];
+        for (header, fetched_length, body_length) in inputs {
+            let result = get_content_range_values(
+                &content_range_headers(header),
+                fetched_length,
+                body_length,
+            );
+            assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch total_length"));
         }
     }
 
