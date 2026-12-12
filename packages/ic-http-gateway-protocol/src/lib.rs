@@ -18,3 +18,6 @@ pub(crate) use consts::*;
 
 mod error;
 pub use error::*;
+
+#[cfg(test)]
+mod test_utils;

@@ -36,6 +36,7 @@ lazy_static = "1"
 rand_chacha = "0.3"
 serde = "1"
 sha2 = "0.11"
+serde_cbor = "0.11"
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = "0.1"
@@ -55,5 +56,6 @@ ic-response-verification = "4.0.1"
 ic-certification = "4.0.1"
 ic-http-certification = "4.0.1"
 ic-asset-certification = "4.0.1"
+ic-verify-bls-signature = "0.6"
 
 ic-http-gateway-protocol = { path = "./packages/ic-http-gateway-protocol", version = "0.0.0-git" }

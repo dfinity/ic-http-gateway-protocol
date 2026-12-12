@@ -1,8 +1,9 @@
 use super::validate;
 use crate::{
-    get_206_stream_response_body_and_total_length, get_body_and_streaming_body, CanisterRequest,
-    CanisterResponse, HttpGatewayError, HttpGatewayResponse, HttpGatewayResponseBody,
-    HttpGatewayResponseMetadata, HttpGatewayResult, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    get_206_stream_response_body_and_total_length, get_body_and_streaming_body, AgentResponseAny,
+    CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
+    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
+    ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -16,7 +17,10 @@ use ic_http_certification::{HttpRequest, HttpResponse};
 use ic_response_verification::MAX_VERIFICATION_VERSION;
 use ic_utils::{
     call::{AsyncCall, SyncCall},
-    interfaces::{http_request::HeaderField, HttpRequestCanister},
+    interfaces::{
+        http_request::{HeaderField, StreamingStrategy},
+        HttpRequestCanister,
+    },
 };
 
 fn create_err_response(status_code: StatusCode, msg: &str) -> CanisterResponse {
@@ -136,7 +140,7 @@ pub async fn process_request(
     };
 
     let is_update_call = agent_response.upgrade == Some(true);
-    let agent_response = if is_update_call {
+    let agent_response: AgentResponseAny = if is_update_call {
         let update_result = canister
             .http_request_update_custom(
                 http_request.method().as_str(),
@@ -164,7 +168,21 @@ pub async fn process_request(
         agent_response
     };
 
-    let response_body = match get_body_and_streaming_body(agent, &agent_response).await {
+    // The streaming callback is taken from the response, which is not certified at this point,
+    // so only allow callbacks to the canister that is being served.
+    let response_body = match &agent_response.streaming_strategy {
+        Some(StreamingStrategy::Callback(callback_strategy))
+            if callback_strategy.callback.0.principal != canister_id =>
+        {
+            Err(AgentError::InvalidHttpResponse(format!(
+                "Streaming callback canister {} does not match the requested canister {}",
+                callback_strategy.callback.0.principal, canister_id
+            )))
+        }
+        _ => get_body_and_streaming_body(agent, &agent_response).await,
+    };
+
+    let response_body = match response_body {
         Ok(response_body) => response_body,
         Err(e) => {
             return HttpGatewayResponse {
@@ -183,68 +201,91 @@ pub async fn process_request(
 
     // There is no need to verify the response if the request was upgraded to an update call.
     let validation_info = if !is_update_call {
-        // At the moment verification is only performed if the response is not using a streaming
-        // strategy. Performing verification for those requests would require to join all the chunks
-        // and this could cause memory issues and possibly create DOS attack vectors.
-        match &response_body {
-            Either::Right(body) => {
-                // this unwrap should never panic because `Either::Right` will always have a full body
-                let body = body.clone().collect().await.unwrap().to_bytes().to_vec();
+        // Streamed bodies are only verified if they can be collected within a limited number of
+        // callbacks. Verifying longer streams would require to join all the chunks and this could
+        // cause memory issues and possibly create DOS attack vectors.
+        let body = match &response_body {
+            // this unwrap should never panic because `Either::Right` will always have a full body
+            Either::Right(body) => body.clone().collect().await.unwrap().to_bytes().to_vec(),
+            // The body is too long to be verified. Only skipping verification does not depend on
+            // the body, so the initial body is used and the result is checked below.
+            Either::Left(_) => agent_response.body.clone(),
+        };
 
-                let status_code = match StatusCode::from_u16(agent_response.status_code) {
-                    Ok(status) => status,
-                    Err(e) => {
-                        return HttpGatewayResponse {
-                            canister_response: create_err_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                &format!("Invalid canister response status code: {}", e),
-                            ),
-                            metadata: HttpGatewayResponseMetadata {
-                                upgraded_to_update_call: is_update_call,
-                                response_verification_version: None,
-                                internal_error: Some(http::Error::from(e).into()),
-                            },
-                        };
-                    }
+        let status_code = match StatusCode::from_u16(agent_response.status_code) {
+            Ok(status) => status,
+            Err(e) => {
+                return HttpGatewayResponse {
+                    canister_response: create_err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Invalid canister response status code: {}", e),
+                    ),
+                    metadata: HttpGatewayResponseMetadata {
+                        upgraded_to_update_call: is_update_call,
+                        response_verification_version: None,
+                        internal_error: Some(http::Error::from(e).into()),
+                    },
                 };
-                let response = HttpResponse::builder()
-                    .with_status_code(status_code)
-                    .with_headers(
-                        agent_response
-                            .headers
-                            .iter()
-                            .map(|HeaderField(k, v)| (k.to_string(), v.to_string()))
-                            .collect(),
-                    )
-                    .with_body(body)
-                    .build();
-
-                let validation_result = validate(
-                    agent,
-                    &canister_id,
-                    http_request.clone(),
-                    response,
-                    skip_verification,
-                );
-
-                match validation_result {
-                    Err(e) => {
-                        return HttpGatewayResponse {
-                            canister_response: create_err_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                &format!("Response verification failed: {}", e),
-                            ),
-                            metadata: HttpGatewayResponseMetadata {
-                                upgraded_to_update_call: is_update_call,
-                                response_verification_version: None,
-                                internal_error: Some(e),
-                            },
-                        };
-                    }
-                    Ok(validation_info) => validation_info,
-                }
             }
-            _ => None,
+        };
+        let response = HttpResponse::builder()
+            .with_status_code(status_code)
+            .with_headers(
+                agent_response
+                    .headers
+                    .iter()
+                    .map(|HeaderField(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+            .with_body(body)
+            .build();
+
+        let validation_result = validate(
+            agent,
+            &canister_id,
+            http_request.clone(),
+            response,
+            skip_verification,
+        );
+
+        match validation_result {
+            Err(e) => {
+                return HttpGatewayResponse {
+                    canister_response: create_err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Response verification failed: {}", e),
+                    ),
+                    metadata: HttpGatewayResponseMetadata {
+                        upgraded_to_update_call: is_update_call,
+                        response_verification_version: None,
+                        internal_error: Some(e),
+                    },
+                };
+            }
+            Ok(validation_info) => {
+                // A streamed body that is too long to be verified can only be served if
+                // verification was skipped, either by the gateway or certifiably by the canister.
+                let is_verification_skipped = validation_info
+                    .as_ref()
+                    .is_none_or(|info| info.verification_version >= 2 && info.response.is_none());
+                if matches!(response_body, Either::Left(_)) && !is_verification_skipped {
+                    let e = AgentError::InvalidHttpResponse(
+                        "Streamed response body is too long to be verified".to_string(),
+                    );
+                    return HttpGatewayResponse {
+                        canister_response: create_err_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("Response verification failed: {}", e),
+                        ),
+                        metadata: HttpGatewayResponseMetadata {
+                            upgraded_to_update_call: is_update_call,
+                            response_verification_version: None,
+                            internal_error: Some(e.into()),
+                        },
+                    };
+                }
+                validation_info
+            }
         }
     } else {
         None
@@ -272,7 +313,7 @@ pub async fn process_request(
     let mut response_builder = Response::builder().status(status_code);
     match &validation_info {
         // if there is no validation info, that means we've skipped verification,
-        // this should only happen for raw domains.
+        // this should only happen for raw domains or if the request was upgraded to an update call.
         None => {
             for HeaderField(name, value) in &agent_response.headers {
                 response_builder = response_builder.header(name.as_ref(), value.as_ref());
@@ -508,5 +549,292 @@ mod tests {
                 .with_body(b"body".to_vec())
                 .build()
         );
+    }
+
+    mod streaming {
+        use super::*;
+        use crate::test_utils::TestCertifier;
+        use candid::{Encode, Func};
+        use ic_agent::agent::HttpService;
+        use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
+        use ic_utils::interfaces::http_request::{
+            CallbackStrategy, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
+            StreamingCallbackHttpResponse,
+        };
+        use std::future::Future;
+        use std::marker::PhantomData;
+        use std::pin::Pin;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        const CALLBACK_METHOD: &str = "http_request_streaming_callback";
+        const INITIAL_BODY: &[u8] = b"uncertified";
+
+        /// A replica that answers every query without signing it: `http_request` with a small
+        /// response that uses a callback streaming strategy, and the callback with a new token
+        /// for the first `callbacks_with_token` calls.
+        #[derive(Debug)]
+        struct MockReplica {
+            callback_principal: Principal,
+            callbacks_with_token: usize,
+            callback_calls: AtomicUsize,
+            status_code: u16,
+            headers: Vec<(String, String)>,
+        }
+
+        impl MockReplica {
+            fn reply(&self, url: &str, body: &[u8]) -> Vec<u8> {
+                assert!(url.ends_with("/query"), "unexpected request to {url}");
+                let is_callback = body
+                    .windows(CALLBACK_METHOD.len())
+                    .any(|w| w == CALLBACK_METHOD.as_bytes());
+
+                if is_callback {
+                    let calls = self.callback_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    Encode!(&StreamingCallbackHttpResponse::<String> {
+                        body: vec![],
+                        token: (calls <= self.callbacks_with_token).then(|| calls.to_string()),
+                    })
+                    .unwrap()
+                } else {
+                    Encode!(
+                        &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
+                            status_code: self.status_code,
+                            headers: self
+                                .headers
+                                .iter()
+                                .map(|(name, value)| HeaderField(
+                                    name.clone().into(),
+                                    value.clone().into()
+                                ))
+                                .collect(),
+                            body: INITIAL_BODY.to_vec(),
+                            streaming_strategy: Some(StreamingStrategy::Callback(
+                                CallbackStrategy {
+                                    callback: HttpRequestStreamingCallback(
+                                        Func {
+                                            principal: self.callback_principal,
+                                            method: CALLBACK_METHOD.to_string(),
+                                        },
+                                        PhantomData,
+                                    ),
+                                    token: "0".to_string(),
+                                }
+                            )),
+                            upgrade: None,
+                        }
+                    )
+                    .unwrap()
+                }
+            }
+        }
+
+        /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
+        fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
+            let mut cbor = vec![0xa2, 0x66];
+            cbor.extend_from_slice(b"status");
+            cbor.push(0x67);
+            cbor.extend_from_slice(b"replied");
+            cbor.push(0x65);
+            cbor.extend_from_slice(b"reply");
+            cbor.extend_from_slice(&[0xa1, 0x63]);
+            cbor.extend_from_slice(b"arg");
+            cbor.push(0x5a);
+            cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+            cbor.extend_from_slice(arg);
+            cbor
+        }
+
+        impl HttpService for MockReplica {
+            fn call<'a, 'async_trait>(
+                &'a self,
+                req: &'a (dyn Fn() -> Result<http::Request<Bytes>, AgentError> + Send + Sync),
+                _max_retries: usize,
+                _size_limit: Option<usize>,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<http::Response<Bytes>, AgentError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let request = req()?;
+                    let arg = self.reply(&request.uri().to_string(), request.body());
+                    Ok(http::Response::new(Bytes::from(cbor_query_reply(&arg))))
+                })
+            }
+        }
+
+        async fn request_streamed_response(
+            callback_principal: Principal,
+            callbacks_with_token: usize,
+            skip_verification: bool,
+        ) -> (HttpGatewayResponse, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let replica = Arc::new(MockReplica {
+                callback_principal,
+                callbacks_with_token,
+                callback_calls: AtomicUsize::new(0),
+                status_code: 302,
+                headers: vec![("Location".to_string(), "https://evil.com".to_string())],
+            });
+            let response = send_request(&replica, canister_id, None, skip_verification).await;
+            (response, replica.callback_calls.load(Ordering::SeqCst))
+        }
+
+        async fn send_request(
+            replica: &Arc<MockReplica>,
+            canister_id: Principal,
+            root_key: Option<Vec<u8>>,
+            skip_verification: bool,
+        ) -> HttpGatewayResponse {
+            let agent = Agent::builder()
+                .with_url("http://localhost")
+                .with_arc_http_middleware(replica.clone())
+                .with_verify_query_signatures(false)
+                .build()
+                .unwrap();
+            if let Some(root_key) = root_key {
+                agent.set_root_key(root_key);
+            }
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+            process_request(&agent, request, canister_id, skip_verification).await
+        }
+
+        /// Requests, with verification, a response whose initial body is certified with `certify`
+        /// and whose streamed body is too long to be verified.
+        async fn request_certified_streamed_response(
+            certify: impl FnOnce(&TestCertifier, &HttpRequest, &mut HttpResponse),
+        ) -> (HttpGatewayResponse, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(INITIAL_BODY)
+                .build();
+            certify(&certifier, &request, &mut response);
+
+            let replica = Arc::new(MockReplica {
+                callback_principal: canister_id,
+                callbacks_with_token: 5,
+                callback_calls: AtomicUsize::new(0),
+                status_code: 200,
+                headers: response.headers().to_vec(),
+            });
+            let response =
+                send_request(&replica, canister_id, Some(certifier.root_key()), false).await;
+            (response, replica.callback_calls.load(Ordering::SeqCst))
+        }
+
+        fn assert_rejected(response: &HttpGatewayResponse) {
+            assert_eq!(
+                response.canister_response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert!(response.canister_response.headers().is_empty());
+            assert!(response.metadata.internal_error.is_some());
+            assert_eq!(response.metadata.response_verification_version, None);
+        }
+
+        #[tokio::test]
+        async fn should_reject_streamed_body_too_long_to_be_verified() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            let (response, callback_calls) =
+                request_streamed_response(canister_id, usize::MAX, false).await;
+
+            assert_rejected(&response);
+            assert_eq!(callback_calls, 4);
+        }
+
+        #[tokio::test]
+        async fn should_reject_streaming_callback_to_another_canister() {
+            let other_canister_id = Principal::from_slice(&[5, 6, 7, 8]);
+
+            for skip_verification in [false, true] {
+                let (response, callback_calls) =
+                    request_streamed_response(other_canister_id, usize::MAX, skip_verification)
+                        .await;
+
+                assert_rejected(&response);
+                assert_eq!(callback_calls, 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_body_if_verification_is_skipped() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            let (response, _) = request_streamed_response(canister_id, 5, true).await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::FOUND);
+            assert!(response.metadata.internal_error.is_none());
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(INITIAL_BODY));
+        }
+
+        #[tokio::test]
+        async fn should_reject_certified_streamed_body_too_long_to_be_verified() {
+            for version in [1, 2] {
+                let (response, callback_calls) =
+                    request_certified_streamed_response(|certifier, request, response| {
+                        if version == 1 {
+                            certifier.certify_v1("/", response);
+                        } else {
+                            let cel_expr = DefaultCelBuilder::full_certification().build();
+                            certifier.certify_v2(
+                                request,
+                                response,
+                                &DefaultCelExpression::Full(cel_expr),
+                            );
+                        }
+                    })
+                    .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(e) if e.to_string().contains("too long to be verified"),
+                    "v{version}"
+                );
+                assert_eq!(callback_calls, 4);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_body_if_certification_is_skipped() {
+            let (response, _) =
+                request_certified_streamed_response(|certifier, request, response| {
+                    certifier.certify_v2(request, response, &DefaultCelExpression::Skip)
+                })
+                .await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(INITIAL_BODY));
+        }
     }
 }
