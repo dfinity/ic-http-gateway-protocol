@@ -171,10 +171,12 @@ pub async fn process_request(
     };
 
     // Only the update call reply itself is certified. Streaming callbacks are fetched with
-    // uncertified query calls, so they must not complete the body of an upgraded response
+    // uncertified query calls, so they can never be verified. Like other streamed bodies that
+    // cannot be verified, they are rejected if a size limit for verified streamed bodies is set,
     // unless verification is explicitly skipped.
     if is_update_call
         && !skip_verification
+        && max_verified_streamed_body_size.is_some()
         && matches!(
             agent_response.streaming_strategy,
             Some(StreamingStrategy::Callback(_))
@@ -246,8 +248,8 @@ pub async fn process_request(
         max_verified_streamed_body_size.is_none() && matches!(response_body, Either::Left(_));
 
     // There is no need to verify the response if the request was upgraded to an update call,
-    // because the update call reply is certified and no streaming callbacks were made for it
-    // (see above) unless verification is skipped.
+    // because the update call reply is certified. Streaming callbacks were only made for it
+    // (see above) if verification is skipped or no size limit for verified streamed bodies is set.
     let validation_info = if !is_update_call && !is_unverified_stream_allowed {
         // Streamed bodies are only verified if they fit within the configured size limit.
         // Verifying longer streams would require to join all the chunks and this could

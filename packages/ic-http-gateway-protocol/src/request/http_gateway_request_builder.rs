@@ -47,7 +47,9 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// longer one is rejected unless verification is skipped, either with
     /// [`Self::unsafe_set_skip_verification`] or certifiably by the canister. Up to this many
     /// bytes, plus one streamed chunk, are collected in memory for each such response, and
-    /// verifying the collected body takes a copy of it.
+    /// verifying the collected body takes a copy of it. A streamed body of a response to an
+    /// update call cannot be verified, so if a limit is set, it is rejected whatever its size
+    /// unless verification is skipped.
     ///
     /// If not set (the default), streamed bodies are not collected and are served without
     /// verification.
