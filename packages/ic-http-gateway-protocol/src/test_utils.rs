@@ -3,7 +3,10 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use bytes::Bytes;
 use candid::{Encode, Principal};
-use ic_agent::{agent::HttpService, Agent, AgentError};
+use ic_agent::{
+    agent::{Envelope, HttpService},
+    to_request_id, Agent, AgentError, TransportCallResponse,
+};
 use ic_certification::{fork, labeled, leaf, Certificate, HashTree};
 use ic_http_certification::{
     utils::add_v2_certificate_header, DefaultCelExpression, HttpCertification,
@@ -155,6 +158,16 @@ impl TestCertifier {
 
 /// Encodes the response as the canister's reply to `http_request`.
 pub(crate) fn encode_http_response(response: &HttpResponse) -> Vec<u8> {
+    encode_http_response_with_upgrade(response, None)
+}
+
+/// Encodes the response as the canister's reply to `http_request`, asking for the request to be
+/// upgraded to an update call.
+pub(crate) fn encode_upgrade_http_response(response: &HttpResponse) -> Vec<u8> {
+    encode_http_response_with_upgrade(response, Some(true))
+}
+
+fn encode_http_response_with_upgrade(response: &HttpResponse, upgrade: Option<bool>) -> Vec<u8> {
     Encode!(
         &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
             status_code: response.status_code().as_u16(),
@@ -165,7 +178,7 @@ pub(crate) fn encode_http_response(response: &HttpResponse) -> Vec<u8> {
                 .collect(),
             body: response.body().to_vec(),
             streaming_strategy: None,
-            upgrade: None,
+            upgrade,
         }
     )
     .unwrap()
@@ -174,7 +187,8 @@ pub(crate) fn encode_http_response(response: &HttpResponse) -> Vec<u8> {
 type Reply = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
 /// A replica that answers every query, without signing it, with the candid-encoded reply that
-/// `reply` returns for the CBOR-encoded query.
+/// `reply` returns for the CBOR-encoded query. It answers every update call the same way, with a
+/// certificate signed with the root key of [TestCertifier].
 pub(crate) struct MockReplica {
     reply: Reply,
     pub(crate) calls: AtomicUsize,
@@ -239,12 +253,20 @@ impl HttpService for MockReplica {
     {
         Box::pin(async move {
             let request = req()?;
-            assert!(request.uri().path().ends_with("/query"));
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(http::Response::new(Bytes::from(cbor_query_reply(&(self
-                .reply)(
-                request.body(),
-            )))))
+            let reply = (self.reply)(request.body());
+            if request.uri().path().ends_with("/call") {
+                let envelope: Envelope = serde_cbor::from_slice(request.body()).unwrap();
+                let request_id = to_request_id(envelope.content.as_ref()).unwrap();
+                let certificate = TestCertifier::new(Principal::anonymous())
+                    .reply_certificate(&request_id[..], &reply);
+                let response = TransportCallResponse::Replied { certificate };
+                return Ok(http::Response::new(Bytes::from(
+                    serde_cbor::to_vec(&response).unwrap(),
+                )));
+            }
+            assert!(request.uri().path().ends_with("/query"));
+            Ok(http::Response::new(Bytes::from(cbor_query_reply(&reply))))
         })
     }
 }

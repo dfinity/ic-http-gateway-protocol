@@ -1200,7 +1200,9 @@ mod tests {
 
     mod stitching {
         use super::*;
-        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use crate::test_utils::{
+            encode_http_response, encode_upgrade_http_response, MockReplica, TestCertifier,
+        };
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
@@ -1215,11 +1217,13 @@ mod tests {
 
         /// Requests an asset of 6 bytes from a replica that answers with 206 responses of 3 bytes.
         /// The first chunk claims `content_range` and is certified with `certification`, the
-        /// second chunk certifies its Content-Range header.
+        /// second chunk certifies its Content-Range header. If `upgrade` is set, the replica
+        /// returns the first chunk in reply to an update call.
         async fn request_asset(
             content_range: &str,
             certification: Certification,
             skip_verification: bool,
+            upgrade: bool,
         ) -> HttpGatewayResponse {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let certifier = TestCertifier::new(canister_id);
@@ -1258,14 +1262,20 @@ mod tests {
                 &mut second_chunk,
                 DefaultResponseCertification::certified_response_headers(vec!["content-range"]),
             );
-            let (first_chunk, second_chunk) = (
+            let (upgrade_chunk, first_chunk, second_chunk) = (
+                encode_upgrade_http_response(&first_chunk),
                 encode_http_response(&first_chunk),
                 encode_http_response(&second_chunk),
             );
-            let replica = MockReplica::new(move |query| {
-                let is_second_chunk_query = query.windows(8).any(|w| w == b"bytes=3-");
+            let replica = MockReplica::new(move |request| {
+                let is_second_chunk_query = request.windows(8).any(|w| w == b"bytes=3-");
+                let is_update_call = request
+                    .windows(b"http_request_update".len())
+                    .any(|w| w == b"http_request_update");
                 if is_second_chunk_query {
                     second_chunk.clone()
+                } else if upgrade && !is_update_call {
+                    upgrade_chunk.clone()
                 } else {
                     first_chunk.clone()
                 }
@@ -1286,6 +1296,7 @@ mod tests {
                 Certification::V2(DefaultResponseCertification::certified_response_headers(
                     vec!["content-range"],
                 )),
+                false,
                 false,
             )
             .await;
@@ -1320,7 +1331,7 @@ mod tests {
                 )),
             ];
             for certification in certifications {
-                let response = request_asset("bytes 0-2/3", certification, false).await;
+                let response = request_asset("bytes 0-2/3", certification, false, false).await;
 
                 assert_eq!(
                     response.canister_response.status(),
@@ -1333,6 +1344,28 @@ mod tests {
             }
         }
 
+        /// Asserts that the response is the stitched asset, with a single Content-Length header
+        /// for the whole asset and no Content-Range header.
+        async fn assert_stitched_asset(response: HttpGatewayResponse, expected_body: &[u8]) {
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert!(response.metadata.internal_error.is_none());
+            let headers = response.canister_response.headers();
+            let content_lengths = headers
+                .get_all(http_header::CONTENT_LENGTH)
+                .iter()
+                .collect::<Vec<_>>();
+            assert_eq!(content_lengths, [&expected_body.len().to_string()]);
+            assert!(headers.get(http_header::CONTENT_RANGE).is_none());
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, expected_body);
+        }
+
         #[tokio::test]
         async fn should_replace_length_headers_of_first_chunk_without_verification() {
             // (Content-Range of the first chunk, stitched body)
@@ -1341,25 +1374,20 @@ mod tests {
                 ("bytes 0-2/3", &[1, 2, 3]),
             ];
             for (content_range, expected_body) in inputs {
-                let response = request_asset(content_range, Certification::None, true).await;
+                let response = request_asset(content_range, Certification::None, true, false).await;
 
-                assert_eq!(response.canister_response.status(), StatusCode::OK);
-                let headers = response.canister_response.headers();
-                let content_lengths = headers
-                    .get_all(http_header::CONTENT_LENGTH)
-                    .iter()
-                    .collect::<Vec<_>>();
-                assert_eq!(content_lengths, [&expected_body.len().to_string()]);
-                assert!(headers.get(http_header::CONTENT_RANGE).is_none());
-                let body = response
-                    .canister_response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes();
-                assert_eq!(body, expected_body);
+                assert_stitched_asset(response, expected_body).await;
             }
+        }
+
+        #[tokio::test]
+        async fn should_stitch_first_chunk_from_update_call_with_certified_continuation() {
+            // Verification is enabled: the first chunk is certified by the update call, and the
+            // continuation must certify its Content-Range header.
+            let response = request_asset("bytes 0-2/6", Certification::None, false, true).await;
+
+            assert!(response.metadata.upgraded_to_update_call);
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
         }
     }
 }
