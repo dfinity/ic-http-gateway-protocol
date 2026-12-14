@@ -1077,6 +1077,101 @@ mod tests {
             (chunks, replica.calls.load(Ordering::SeqCst))
         }
 
+        /// Streams, without verification, an asset that the replica splits into chunks of
+        /// `chunk_lengths` bytes, starting from the first chunk.
+        async fn stream_chunked_asset(
+            chunk_lengths: &[usize],
+        ) -> (Vec<u8>, Result<Vec<Bytes>, AgentError>, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let total_length = chunk_lengths.iter().sum::<usize>();
+            let asset = (0..total_length).map(|i| i as u8).collect::<Vec<_>>();
+            // the length of the chunk that starts at each offset
+            let mut chunk_lengths_by_begin = std::collections::HashMap::new();
+            let mut begin = 0;
+            for length in chunk_lengths {
+                chunk_lengths_by_begin.insert(begin, *length);
+                begin += length;
+            }
+
+            let replica = {
+                let asset = asset.clone();
+                MockReplica::new(move |query| {
+                    let range = query
+                        .windows(6)
+                        .position(|w| w == b"bytes=")
+                        .expect("missing Range header");
+                    let begin = query[range + 6..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .fold(0, |n, b| n * 10 + usize::from(b - b'0'));
+                    let length = chunk_lengths_by_begin[&begin];
+                    let chunk = HttpResponse::builder()
+                        .with_status_code(StatusCode::PARTIAL_CONTENT)
+                        .with_headers(vec![(
+                            "Content-Range".to_string(),
+                            format!("bytes {}-{}/{}", begin, begin + length - 1, asset.len()),
+                        )])
+                        .with_body(asset[begin..begin + length].to_vec())
+                        .build();
+                    encode_http_response(&chunk)
+                })
+            };
+
+            let first_length = chunk_lengths[0];
+            let first_content_range = format!("bytes 0-{}/{}", first_length - 1, total_length);
+            let result = match get_initial_stream_state(
+                HttpRequest::get("/some_file").build(),
+                canister_id,
+                &content_range_headers(&first_content_range),
+                first_length,
+                true,
+            ) {
+                Err(e) => Err(e),
+                Ok(stream_state) => {
+                    let agent = replica.agent(TestCertifier::new(canister_id).root_key());
+                    create_206_body_stream(agent, stream_state, asset[..first_length].to_vec())
+                        .into_data_stream()
+                        .try_collect::<Vec<_>>()
+                        .await
+                }
+            };
+            (asset, result, replica.calls.load(Ordering::SeqCst))
+        }
+
+        #[tokio::test]
+        async fn should_stream_chunks_until_the_last_call() {
+            let inputs = [
+                // the last chunk is fetched with the last call allowed
+                vec![1; MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT],
+                // uneven chunks
+                vec![999, 1, 1],
+            ];
+            for chunk_lengths in inputs {
+                let (asset, result, calls) = stream_chunked_asset(&chunk_lengths).await;
+
+                let chunks = result.expect("unexpected error in body stream");
+                assert_eq!(chunks.concat(), asset);
+                assert_eq!(calls, chunk_lengths.len() - 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_chunk_too_small_for_the_remaining_calls() {
+            let inputs = [
+                // the initial chunk is large enough, but the next one is not
+                vec![5000, 1, 4999],
+                // the remaining calls decrease with every call: 1000 bytes are left after the
+                // first chunk, which 1-byte chunks could only fetch without the first call
+                [vec![2], vec![1; 1000]].concat(),
+            ];
+            for chunk_lengths in inputs {
+                let (_, result, calls) = stream_chunked_asset(&chunk_lengths).await;
+
+                assert_matches!(result, Err(e) if e.to_string().contains("is too small to fetch"));
+                assert_eq!(calls, 1);
+            }
+        }
+
         fn assert_stitched(chunks: &[Result<Bytes, AgentError>]) {
             assert_matches!(chunks, [Ok(first), Ok(second)]
                 if first[..] == [1, 2, 3] && second[..] == [4, 5, 6]);
