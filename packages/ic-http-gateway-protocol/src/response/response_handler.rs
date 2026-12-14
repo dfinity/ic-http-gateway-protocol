@@ -468,6 +468,20 @@ fn create_206_stream(
                 Ok((response,)) => response,
                 Err(e) => return Err(e),
             };
+            // Only a 206 response without a streaming strategy can be a chunk, so check this
+            // before parsing its Content-Range header.
+            if agent_response.streaming_strategy.is_some() {
+                return Err(AgentError::InvalidHttpResponse(
+                    "unexpected StreamingStrategy".to_string(),
+                ));
+            }
+
+            if agent_response.status_code != StatusCode::PARTIAL_CONTENT.as_u16() {
+                return Err(AgentError::InvalidHttpResponse(format!(
+                    "unexpected status code {} for a chunk starting at {}",
+                    agent_response.status_code, stream_state.fetched_length
+                )));
+            }
             let range_values = get_content_range_values(
                 &agent_response.headers,
                 stream_state.fetched_length,
@@ -490,18 +504,6 @@ fn create_206_stream(
                 + 1;
             let current_fetched_length = stream_state.fetched_length + chunk_length;
             // Verify the chunk from the range response.
-            if agent_response.streaming_strategy.is_some() {
-                return Err(AgentError::InvalidHttpResponse(
-                    "unexpected StreamingStrategy".to_string(),
-                ));
-            }
-
-            if agent_response.status_code != StatusCode::PARTIAL_CONTENT.as_u16() {
-                return Err(AgentError::InvalidHttpResponse(format!(
-                    "unexpected status code {} for a chunk starting at {}",
-                    agent_response.status_code, stream_state.fetched_length
-                )));
-            }
             let response = HttpResponse::builder()
                 .with_status_code(StatusCode::PARTIAL_CONTENT)
                 .with_headers(
@@ -1046,11 +1048,21 @@ mod tests {
                     certifier.certify_v2(&request, &mut chunk, &DefaultCelExpression::Skip)
                 }
             }
+            stream_encoded_continuation(&certifier, canister_id, chunk, skip_verification).await
+        }
+
+        /// Streams the second half of a 6-byte asset, which `chunk` is the reply for.
+        async fn stream_encoded_continuation(
+            certifier: &TestCertifier,
+            canister_id: Principal,
+            chunk: HttpResponse<'static>,
+            skip_verification: bool,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
             let chunk = encode_http_response(&chunk);
             let replica = MockReplica::new(move |_| chunk.clone());
 
             let stream_state = StreamState {
-                http_request: request,
+                http_request: HttpRequest::get("/some_file").build(),
                 canister_id,
                 total_length: 6,
                 fetched_length: 3,
@@ -1125,6 +1137,30 @@ mod tests {
             for skip_verification in [true, false] {
                 let (chunks, calls) =
                     stream_continuation(200, Certification::None, skip_verification).await;
+
+                assert_rejected(&chunks, "unexpected status code 200");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_unexpected_status_code_before_parsing_range() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            // a canister that ignores the Range header and returns the whole asset
+            let chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(vec![1, 2, 3, 4, 5, 6])
+                .build();
+
+            for skip_verification in [true, false] {
+                let (chunks, calls) = stream_encoded_continuation(
+                    &certifier,
+                    canister_id,
+                    chunk.clone(),
+                    skip_verification,
+                )
+                .await;
 
                 assert_rejected(&chunks, "unexpected status code 200");
                 assert_eq!(calls, 1);
