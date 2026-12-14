@@ -334,7 +334,8 @@ fn check_chunk_length(
     let remaining_length = range_values.total_length - range_values.range_end - 1;
     if remaining_length > chunk_length.saturating_mul(remaining_calls) {
         return Err(AgentError::InvalidHttpResponse(format!(
-            "chunk length={} is too small to fetch the remaining {} bytes within {} calls",
+            "chunk length={} is too small to fetch the remaining {} bytes within {} calls \
+            with chunks that are not larger",
             chunk_length, remaining_length, remaining_calls
         )));
     }
