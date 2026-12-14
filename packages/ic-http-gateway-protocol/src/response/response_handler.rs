@@ -17,7 +17,7 @@ use ic_utils::{
     },
 };
 
-// Limit the total number of calls to an HTTP Request loop to 1000 for now.
+// Limit the total number of calls made to stream the body of one response to 1000 for now.
 static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 
 // Limit the number of Stream Callbacks buffered
@@ -47,6 +47,8 @@ pub async fn get_body_and_streaming_body(
 
     let mut body = response.body.clone();
     let mut token = Some(callback_strategy.token);
+    // Callbacks made to collect the body count towards the limit for the whole stream.
+    let mut callback_count = 0;
 
     if let Some(max_body_size) = max_verified_body_size {
         let mut chunks = std::pin::pin!(create_stream(
@@ -60,6 +62,7 @@ pub async fn get_body_and_streaming_body(
             let Some((mut chunk, next_token)) = chunks.try_next().await? else {
                 break;
             };
+            callback_count += 1;
             body.append(&mut chunk);
             token = next_token;
         }
@@ -72,7 +75,13 @@ pub async fn get_body_and_streaming_body(
     }
 
     // fallback to uncertified streaming using what we've streamed so far as the initial body
-    let body_stream = create_body_stream(agent.clone(), callback_strategy.callback, token, body);
+    let body_stream = create_body_stream(
+        agent.clone(),
+        callback_strategy.callback,
+        token,
+        body,
+        MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - callback_count,
+    );
 
     Ok(HttpGatewayResponseBody::Left(body_stream))
 }
@@ -82,12 +91,14 @@ fn create_body_stream(
     callback: HttpRequestStreamingCallbackAny,
     token: Option<Token>,
     initial_body: Vec<u8>,
+    max_callback_count: usize,
 ) -> ResponseBodyStream {
-    let chunks_stream = create_stream(agent, callback, token).map_ok(|(body, _)| body);
+    let chunks_stream = create_stream(agent, callback, token)
+        .take(max_callback_count)
+        .map_ok(|(body, _)| body);
 
     let body_stream = stream::once(async move { Ok(initial_body) })
         .chain(chunks_stream)
-        .take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
         .map(|x| async move { x })
         .buffered(STREAM_CALLBACK_BUFFER);
 
@@ -100,8 +111,8 @@ fn create_body_stream(
 /// DATA frame carries no information. Over HTTP/2 it would be sent as an empty DATA frame without
 /// the END_STREAM flag, so no empty DATA frames are emitted at all.
 ///
-/// This must be applied after `.take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)`, so that
-/// skipped chunks still count towards the limit on the number of calls made to the canister.
+/// This must be applied after the limit on the number of calls made to the canister, so that
+/// skipped chunks still count towards it.
 fn chunks_to_frames<S>(chunks: S) -> impl Stream<Item = ResponseBodyStreamItem>
 where
     S: Stream<Item = Result<Vec<u8>, AgentError>>,

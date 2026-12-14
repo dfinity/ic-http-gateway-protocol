@@ -860,6 +860,34 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_limit_number_of_callbacks_without_size_limit() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            let (response, replica) =
+                request_streamed_response(canister_id, usize::MAX, false, None).await;
+            let body = collect_body(response).await;
+
+            assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+            assert_eq!(body, streamed_body(999));
+        }
+
+        #[tokio::test]
+        async fn should_limit_number_of_callbacks_across_collection_and_streaming() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            // the body is collected with 10 callbacks, then the rest is streamed
+            let collected_size = INITIAL_BODY.len() + 9 * CHUNK.len();
+
+            for max_size in [collected_size, usize::MAX] {
+                let (response, replica) =
+                    request_streamed_response(canister_id, usize::MAX, true, Some(max_size)).await;
+                let body = collect_body(response).await;
+
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+                assert_eq!(body, streamed_body(999));
+            }
+        }
+
+        #[tokio::test]
         async fn should_reject_streaming_callback_to_another_canister() {
             let other_canister_id = Principal::from_slice(&[5, 6, 7, 8]);
 
