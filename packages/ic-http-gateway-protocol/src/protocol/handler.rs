@@ -183,7 +183,9 @@ pub async fn process_request(
         )
     {
         let e = AgentError::InvalidHttpResponse(
-            "Streaming callbacks are not supported for responses to update calls".to_string(),
+            "Streamed body of a response to an update call cannot be verified: its streaming \
+            callbacks are uncertified query calls"
+                .to_string(),
         );
         return HttpGatewayResponse {
             canister_response: create_err_response(
@@ -968,7 +970,7 @@ mod tests {
                 assert!(response.metadata.upgraded_to_update_call);
                 assert_matches::assert_matches!(
                     &response.metadata.internal_error,
-                    Some(e) if e.to_string().contains("not supported for responses to update calls")
+                    Some(e) if e.to_string().contains("response to an update call cannot be verified")
                 );
                 assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
                 assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
