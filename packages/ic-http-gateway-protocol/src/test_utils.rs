@@ -191,7 +191,7 @@ impl fmt::Debug for MockReplica {
 }
 
 /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
-fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
+pub(crate) fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
     let mut cbor = vec![0xa2, 0x66];
     cbor.extend_from_slice(b"status");
     cbor.push(0x67);

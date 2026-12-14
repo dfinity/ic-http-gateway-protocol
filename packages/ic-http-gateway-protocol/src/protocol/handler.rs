@@ -586,7 +586,7 @@ mod tests {
 
     mod streaming {
         use super::*;
-        use crate::test_utils::TestCertifier;
+        use crate::test_utils::{cbor_query_reply, TestCertifier};
         use candid::{Encode, Func};
         use ic_agent::agent::HttpService;
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
@@ -663,22 +663,6 @@ mod tests {
                     .unwrap()
                 }
             }
-        }
-
-        /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
-        fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
-            let mut cbor = vec![0xa2, 0x66];
-            cbor.extend_from_slice(b"status");
-            cbor.push(0x67);
-            cbor.extend_from_slice(b"replied");
-            cbor.push(0x65);
-            cbor.extend_from_slice(b"reply");
-            cbor.extend_from_slice(&[0xa1, 0x63]);
-            cbor.extend_from_slice(b"arg");
-            cbor.push(0x5a);
-            cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
-            cbor.extend_from_slice(arg);
-            cbor
         }
 
         impl HttpService for MockReplica {
