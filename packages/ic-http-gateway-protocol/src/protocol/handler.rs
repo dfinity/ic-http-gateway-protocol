@@ -1,9 +1,10 @@
 use super::validate;
 use crate::{
-    get_206_stream_response_body_and_total_length, get_body_and_streaming_body, AgentResponseAny,
-    CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
-    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
-    ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME, MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
+    get_206_stream_response_body_and_total_length, get_206_trusted_headers,
+    get_body_and_streaming_body, AgentResponseAny, CanisterRequest, CanisterResponse,
+    HttpGatewayError, HttpGatewayResponse, HttpGatewayResponseBody, HttpGatewayResponseMetadata,
+    HttpGatewayResult, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -348,6 +349,16 @@ pub async fn process_request(
         }
     };
 
+    // If the request is not a range-request, but got range-response, clients obtain the full
+    // asset via a streaming response, so the "Content-Range" and "Content-Length" headers of the
+    // first chunk are not copied. A "Content-Length" header for the full asset is added below.
+    let is_first_chunk_length_header = |name: &str| {
+        !is_range_request
+            && status_code == 206
+            && (name.eq_ignore_ascii_case(http_header::CONTENT_RANGE.as_ref())
+                || name.eq_ignore_ascii_case(http_header::CONTENT_LENGTH.as_ref()))
+    };
+
     let mut response_builder = Response::builder().status(status_code);
     match &validation_info {
         // if there is no validation info, that means we've skipped verification,
@@ -355,7 +366,9 @@ pub async fn process_request(
         // or for streamed bodies if no size limit for verified streamed bodies is set.
         None => {
             for HeaderField(name, value) in &agent_response.headers {
-                response_builder = response_builder.header(name.as_ref(), value.as_ref());
+                if !is_first_chunk_length_header(name) {
+                    response_builder = response_builder.header(name.as_ref(), value.as_ref());
+                }
             }
         }
 
@@ -388,17 +401,7 @@ pub async fn process_request(
                     // assume the developer knows what they're doing and return the response as-is
                     None => {
                         for HeaderField(name, value) in &agent_response.headers {
-                            // If the request is not a range-request, but got range-response,
-                            // do not copy "Content-Range" and "Content-Length" headers,
-                            // as clients obtain the full asset via a streaming response.
-                            if !is_range_request
-                                && status_code == 206
-                                && (name.eq_ignore_ascii_case(http_header::CONTENT_RANGE.as_ref())
-                                    || name
-                                        .eq_ignore_ascii_case(http_header::CONTENT_LENGTH.as_ref()))
-                            {
-                                // skip copying
-                            } else {
+                            if !is_first_chunk_length_header(name) {
                                 response_builder =
                                     response_builder.header(name.as_ref(), value.as_ref());
                             }
@@ -408,17 +411,7 @@ pub async fn process_request(
                     // return only the certified headers
                     Some(certified_http_response) => {
                         for (name, value) in &certified_http_response.headers {
-                            // If the request is not a range-request, but got range-response,
-                            // do not copy "Content-Range" and "Content-Length" headers,
-                            // as clients obtain the full asset via a streaming response.
-                            if !is_range_request
-                                && status_code == 206
-                                && (name.eq_ignore_ascii_case(http_header::CONTENT_RANGE.as_ref())
-                                    || name
-                                        .eq_ignore_ascii_case(http_header::CONTENT_LENGTH.as_ref()))
-                            {
-                                // skip copying
-                            } else {
+                            if !is_first_chunk_length_header(name) {
                                 response_builder = response_builder.header(name, value);
                             }
                         }
@@ -431,12 +424,13 @@ pub async fn process_request(
     let response_body: HttpGatewayResponseBody = if status_code == 206 && !is_range_request {
         // We got only the first chunk, add a correct content-length-header,
         // and turn the response into a streaming response.
+        // Only a Content-Range header covered by the verification can be used for this.
         let (stream_response_body, content_length) =
             match get_206_stream_response_body_and_total_length(
                 agent,
                 http_request,
                 canister_id,
-                &agent_response.headers,
+                &get_206_trusted_headers(&agent_response.headers, validation_info.as_ref()),
                 response_body,
                 skip_verification,
             )
@@ -592,7 +586,7 @@ mod tests {
 
     mod streaming {
         use super::*;
-        use crate::test_utils::TestCertifier;
+        use crate::test_utils::{cbor_query_reply, TestCertifier};
         use candid::{Encode, Func};
         use ic_agent::agent::HttpService;
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
@@ -669,22 +663,6 @@ mod tests {
                     .unwrap()
                 }
             }
-        }
-
-        /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
-        fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
-            let mut cbor = vec![0xa2, 0x66];
-            cbor.extend_from_slice(b"status");
-            cbor.push(0x67);
-            cbor.extend_from_slice(b"replied");
-            cbor.push(0x65);
-            cbor.extend_from_slice(b"reply");
-            cbor.extend_from_slice(&[0xa1, 0x63]);
-            cbor.extend_from_slice(b"arg");
-            cbor.push(0x5a);
-            cbor.extend_from_slice(&(arg.len() as u32).to_be_bytes());
-            cbor.extend_from_slice(arg);
-            cbor
         }
 
         impl HttpService for MockReplica {
@@ -1079,6 +1057,171 @@ mod tests {
             assert!(response.metadata.internal_error.is_none());
             assert_eq!(response.metadata.response_verification_version, Some(2));
             assert_eq!(collect_body(response).await, streamed_body(5));
+        }
+    }
+
+    mod stitching {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use ic_http_certification::{
+            DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
+        };
+
+        /// How the first chunk that the replica returns is certified.
+        enum Certification {
+            None,
+            V1,
+            V2(DefaultResponseCertification<'static>),
+            V2Skip,
+        }
+
+        /// Requests an asset of 6 bytes from a replica that answers with 206 responses of 3 bytes.
+        /// The first chunk claims `content_range` and is certified with `certification`, the
+        /// second chunk certifies its Content-Range header.
+        async fn request_asset(
+            content_range: &str,
+            certification: Certification,
+            skip_verification: bool,
+        ) -> HttpGatewayResponse {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let chunk = |content_range: &str, body: Vec<u8>| {
+                HttpResponse::builder()
+                    .with_status_code(StatusCode::PARTIAL_CONTENT)
+                    .with_headers(vec![
+                        ("Content-Range".to_string(), content_range.to_string()),
+                        ("Content-Length".to_string(), body.len().to_string()),
+                    ])
+                    .with_body(body)
+                    .build()
+            };
+            let certify_v2 = |response: &mut HttpResponse, response_certification| {
+                let cel_expr = DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(response_certification)
+                    .build();
+                let cel_expr = DefaultCelExpression::ResponseOnly(cel_expr);
+                certifier.certify_v2(&request, response, &cel_expr);
+            };
+
+            let mut first_chunk = chunk(content_range, vec![1, 2, 3]);
+            match certification {
+                Certification::None => {}
+                Certification::V1 => certifier.certify_v1("/some_file", &mut first_chunk),
+                Certification::V2(response_certification) => {
+                    certify_v2(&mut first_chunk, response_certification)
+                }
+                Certification::V2Skip => {
+                    certifier.certify_v2(&request, &mut first_chunk, &DefaultCelExpression::Skip)
+                }
+            }
+            let mut second_chunk = chunk("bytes 3-5/6", vec![4, 5, 6]);
+            certify_v2(
+                &mut second_chunk,
+                DefaultResponseCertification::certified_response_headers(vec!["content-range"]),
+            );
+            let (first_chunk, second_chunk) = (
+                encode_http_response(&first_chunk),
+                encode_http_response(&second_chunk),
+            );
+            let replica = MockReplica::new(move |query| {
+                let is_second_chunk_query = query.windows(8).any(|w| w == b"bytes=3-");
+                if is_second_chunk_query {
+                    second_chunk.clone()
+                } else {
+                    first_chunk.clone()
+                }
+            });
+
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .uri("/some_file")
+                .body(Bytes::new())
+                .unwrap();
+            process_request(&agent, request, canister_id, skip_verification, None).await
+        }
+
+        #[tokio::test]
+        async fn should_stitch_chunks_with_certified_content_range_header() {
+            let response = request_asset(
+                "bytes 0-2/6",
+                Certification::V2(DefaultResponseCertification::certified_response_headers(
+                    vec!["content-range"],
+                )),
+                false,
+            )
+            .await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert_eq!(
+                response.canister_response.headers()[http_header::CONTENT_LENGTH],
+                "6"
+            );
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(&[1, 2, 3, 4, 5, 6]));
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunks_with_uncertified_content_range_header() {
+            // The first chunk claims that it is the whole asset.
+            let certifications = [
+                // v1 certifies neither the status code nor the headers
+                Certification::V1,
+                Certification::V2Skip,
+                Certification::V2(DefaultResponseCertification::certified_response_headers(
+                    vec![],
+                )),
+                Certification::V2(DefaultResponseCertification::response_header_exclusions(
+                    vec!["content-range"],
+                )),
+            ];
+            for certification in certifications {
+                let response = request_asset("bytes 0-2/3", certification, false).await;
+
+                assert_eq!(
+                    response.canister_response.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR
+                );
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(e) if e.to_string().contains("not covered by response verification")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_replace_length_headers_of_first_chunk_without_verification() {
+            // (Content-Range of the first chunk, stitched body)
+            let inputs: [(&str, &[u8]); 2] = [
+                ("bytes 0-2/6", &[1, 2, 3, 4, 5, 6]),
+                ("bytes 0-2/3", &[1, 2, 3]),
+            ];
+            for (content_range, expected_body) in inputs {
+                let response = request_asset(content_range, Certification::None, true).await;
+
+                assert_eq!(response.canister_response.status(), StatusCode::OK);
+                let headers = response.canister_response.headers();
+                let content_lengths = headers
+                    .get_all(http_header::CONTENT_LENGTH)
+                    .iter()
+                    .collect::<Vec<_>>();
+                assert_eq!(content_lengths, [&expected_body.len().to_string()]);
+                assert!(headers.get(http_header::CONTENT_RANGE).is_none());
+                let body = response
+                    .canister_response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                assert_eq!(body, expected_body);
+            }
         }
     }
 }
