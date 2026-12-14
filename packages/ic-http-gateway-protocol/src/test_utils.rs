@@ -222,6 +222,17 @@ impl fmt::Debug for MockReplica {
     }
 }
 
+/// Returns the CBOR-encoded response of the `call` endpoint to the CBOR-encoded `envelope` of an
+/// update call: a certificate, signed with the root key of [TestCertifier], stating that the call
+/// was replied to with `reply`.
+pub(crate) fn certified_call_reply(envelope: &[u8], reply: &[u8]) -> Vec<u8> {
+    let envelope: Envelope = serde_cbor::from_slice(envelope).unwrap();
+    let request_id = to_request_id(envelope.content.as_ref()).unwrap();
+    let certificate =
+        TestCertifier::new(Principal::anonymous()).reply_certificate(&request_id[..], reply);
+    serde_cbor::to_vec(&TransportCallResponse::Replied { certificate }).unwrap()
+}
+
 /// Encodes `{"status": "replied", "reply": {"arg": arg}}` as CBOR.
 pub(crate) fn cbor_query_reply(arg: &[u8]) -> Vec<u8> {
     let mut cbor = vec![0xa2, 0x66];
@@ -256,14 +267,8 @@ impl HttpService for MockReplica {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let reply = (self.reply)(request.body());
             if request.uri().path().ends_with("/call") {
-                let envelope: Envelope = serde_cbor::from_slice(request.body()).unwrap();
-                let request_id = to_request_id(envelope.content.as_ref()).unwrap();
-                let certificate = TestCertifier::new(Principal::anonymous())
-                    .reply_certificate(&request_id[..], &reply);
-                let response = TransportCallResponse::Replied { certificate };
-                return Ok(http::Response::new(Bytes::from(
-                    serde_cbor::to_vec(&response).unwrap(),
-                )));
+                let reply = certified_call_reply(request.body(), &reply);
+                return Ok(http::Response::new(Bytes::from(reply)));
             }
             assert!(request.uri().path().ends_with("/query"));
             Ok(http::Response::new(Bytes::from(cbor_query_reply(&reply))))

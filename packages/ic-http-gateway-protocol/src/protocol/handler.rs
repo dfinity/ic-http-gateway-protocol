@@ -618,10 +618,9 @@ mod tests {
 
     mod streaming {
         use super::*;
-        use crate::test_utils::{cbor_query_reply, TestCertifier};
+        use crate::test_utils::{cbor_query_reply, certified_call_reply, TestCertifier};
         use candid::{Encode, Func};
-        use ic_agent::agent::{Envelope, HttpService};
-        use ic_agent::{to_request_id, TransportCallResponse};
+        use ic_agent::agent::HttpService;
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
         use ic_utils::interfaces::http_request::{
             CallbackStrategy, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
@@ -692,11 +691,7 @@ mod tests {
             /// Answers an update call to `http_request_update` with a certified reply.
             fn update_reply(&self, body: &[u8]) -> Vec<u8> {
                 self.update_calls.fetch_add(1, Ordering::SeqCst);
-                let envelope: Envelope = serde_cbor::from_slice(body).unwrap();
-                let request_id = to_request_id(envelope.content.as_ref()).unwrap();
-                let certificate = TestCertifier::new(self.callback_principal)
-                    .reply_certificate(&request_id[..], &self.http_response(None));
-                serde_cbor::to_vec(&TransportCallResponse::Replied { certificate }).unwrap()
+                certified_call_reply(body, &self.http_response(None))
             }
 
             fn reply(&self, url: &str, body: &[u8]) -> Vec<u8> {
