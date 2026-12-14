@@ -49,6 +49,33 @@ impl TestCertifier {
 
     /// Returns a CBOR-encoded certificate of the canister's certified data, for the current time.
     fn certificate(&self, certified_data: [u8; 32]) -> Vec<u8> {
+        self.certificate_of(labeled(
+            "canister",
+            labeled(
+                self.canister_id.as_slice(),
+                labeled("certified_data", leaf(certified_data.to_vec())),
+            ),
+        ))
+    }
+
+    /// Returns a CBOR-encoded certificate stating that the call with `request_id` was replied
+    /// to with `reply`, for the current time.
+    pub(crate) fn reply_certificate(&self, request_id: &[u8], reply: &[u8]) -> Vec<u8> {
+        self.certificate_of(labeled(
+            "request_status",
+            labeled(
+                request_id,
+                fork(
+                    labeled("reply", leaf(reply.to_vec())),
+                    labeled("status", leaf(b"replied".to_vec())),
+                ),
+            ),
+        ))
+    }
+
+    /// Returns a CBOR-encoded certificate of `tree`, whose labels must sort before "time",
+    /// for the current time.
+    fn certificate_of(&self, tree: HashTree) -> Vec<u8> {
         let mut time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -64,16 +91,7 @@ impl TestCertifier {
             time_leb128.push(byte | 0x80);
         }
 
-        let tree: HashTree = fork(
-            labeled(
-                "canister",
-                labeled(
-                    self.canister_id.as_slice(),
-                    labeled("certified_data", leaf(certified_data.to_vec())),
-                ),
-            ),
-            labeled("time", leaf(time_leb128)),
-        );
+        let tree = fork(tree, labeled("time", leaf(time_leb128)));
         let message = [b"\x0Dic-state-root".as_slice(), &tree.digest()].concat();
         let signature = self.key.sign(&message).serialize().to_vec();
         serde_cbor::to_vec(&Certificate {
