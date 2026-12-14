@@ -156,6 +156,8 @@ struct StreamState<'a> {
     pub total_length: usize,
     pub fetched_length: usize,
     pub skip_verification: bool,
+    /// The number of calls that can still be made to fetch further chunks.
+    pub remaining_calls: usize,
 }
 
 pub async fn get_206_stream_response_body_and_total_length(
@@ -314,18 +316,29 @@ fn get_content_range_values(
             range_values.range_begin, fetched_length
         )));
     }
-    // Every chunk except the last must be large enough for the total length to be reachable
-    // within the limit on the number of calls, otherwise the stream would be cut off anyway.
-    if range_values.range_end + 1 < range_values.total_length
-        && body_length.saturating_mul(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
-            < range_values.total_length
-    {
+    Ok(range_values)
+}
+
+/// Checks that the rest of the asset can be fetched within `remaining_calls` calls if every
+/// further chunk is at least as large as this one.
+///
+/// This is a conservative policy: later chunks could be larger. But a stream of chunks that are
+/// too small for the rest of the asset would be cut off by the limit on the number of calls,
+/// so it is rejected as soon as a chunk is too small.
+fn check_chunk_length(
+    range_values: &ContentRangeValues,
+    remaining_calls: usize,
+) -> Result<(), AgentError> {
+    // `parse_content_range_header_str` guarantees that `range_begin <= range_end < total_length`.
+    let chunk_length = range_values.range_end - range_values.range_begin + 1;
+    let remaining_length = range_values.total_length - range_values.range_end - 1;
+    if remaining_length > chunk_length.saturating_mul(remaining_calls) {
         return Err(AgentError::InvalidHttpResponse(format!(
-            "chunk length={} is too small to fetch total_length={} within {} calls",
-            body_length, range_values.total_length, MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT
+            "chunk length={} is too small to fetch the remaining {} bytes within {} calls",
+            chunk_length, remaining_length, remaining_calls
         )));
     }
-    Ok(range_values)
+    Ok(())
 }
 
 fn get_initial_stream_state<'a>(
@@ -336,6 +349,9 @@ fn get_initial_stream_state<'a>(
     skip_verification: bool,
 ) -> Result<StreamState<'a>, AgentError> {
     let range_values = get_content_range_values(response_headers, 0, initial_body_length)?;
+    // The initial body counts towards the limit on the number of calls for the stream.
+    let remaining_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+    check_chunk_length(&range_values, remaining_calls)?;
 
     Ok(StreamState {
         http_request,
@@ -346,6 +362,7 @@ fn get_initial_stream_state<'a>(
             .saturating_sub(range_values.range_begin)
             + 1,
         skip_verification,
+        remaining_calls,
     })
 }
 
@@ -411,6 +428,8 @@ fn create_206_stream(
                     range_values.total_length, stream_state.total_length
                 )));
             }
+            let remaining_calls = stream_state.remaining_calls.saturating_sub(1);
+            check_chunk_length(&range_values, remaining_calls)?;
             let new_bytes_begin = stream_state
                 .fetched_length
                 .saturating_sub(range_values.range_begin);
@@ -468,6 +487,7 @@ fn create_206_stream(
             let maybe_new_state = if current_fetched_length < stream_state.total_length {
                 Some(StreamState {
                     fetched_length: current_fetched_length,
+                    remaining_calls,
                     ..stream_state
                 })
             } else {
@@ -566,6 +586,10 @@ mod tests {
         assert_eq!(state.fetched_length, 3);
         assert_eq!(state.total_length, 10);
         assert_eq!(state.skip_verification, skip_verification);
+        assert_eq!(
+            state.remaining_calls,
+            MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1
+        );
     }
 
     #[test]
@@ -650,8 +674,6 @@ mod tests {
             ("bytes 0-9/1000", 0, 10),
             ("bytes 100-149/1000", 100, 50),
             ("bytes 999-999/1000", 999, 1),
-            ("bytes 0-0/1000", 0, 1), // just large enough to reach the total within the limit
-            ("bytes 4999-4999/5000", 4999, 1), // the last chunk may be small
         ];
         for (header, fetched_length, body_length) in inputs {
             let result = get_content_range_values(
@@ -708,22 +730,63 @@ mod tests {
         }
     }
 
+    fn check_chunk_length_for(header: &str, remaining_calls: usize) -> Result<(), AgentError> {
+        check_chunk_length(&parse_content_range_header_str(header)?, remaining_calls)
+    }
+
     #[test]
-    fn should_fail_get_content_range_values_with_unreachable_total_length() {
-        // (Content-Range, fetched_length, body_length)
+    fn should_accept_chunks_that_can_reach_total_length() {
+        let max_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+        // (Content-Range, remaining_calls)
         let inputs = [
-            ("bytes 0-0/1001", 0, 1),
-            ("bytes 100-100/1000000", 100, 1),
-            ("bytes 0-999/2000000", 0, 1000),
+            ("bytes 0-9/1000", max_calls),
+            ("bytes 0-0/1000", max_calls), // just large enough to reach the total within the limit
+            ("bytes 4999-4999/5000", 0),   // the last chunk may be small
+            ("bytes 10-19/50", 3),         // just large enough for the remaining calls
+            // uneven chunks: a small chunk is fine if little is left to fetch
+            ("bytes 0-998/1001", max_calls),
+            ("bytes 999-999/1001", max_calls - 1),
         ];
-        for (header, fetched_length, body_length) in inputs {
-            let result = get_content_range_values(
-                &content_range_headers(header),
-                fetched_length,
-                body_length,
+        for (header, remaining_calls) in inputs {
+            let result = check_chunk_length_for(header, remaining_calls);
+            assert!(
+                result.is_ok(),
+                "unexpected error for '{header}': {result:?}"
             );
-            assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch total_length"));
         }
+    }
+
+    #[test]
+    fn should_fail_check_chunk_length_with_unreachable_total_length() {
+        let max_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+        // (Content-Range, remaining_calls)
+        let inputs = [
+            ("bytes 0-0/1001", max_calls),
+            ("bytes 100-100/1000000", max_calls),
+            ("bytes 0-999/2000000", max_calls),
+            ("bytes 10-19/51", 3),
+            ("bytes 10-10/1000", 0),
+        ];
+        for (header, remaining_calls) in inputs {
+            let result = check_chunk_length_for(header, remaining_calls);
+            assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_initial_stream_state_with_unreachable_total_length() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+        let result = get_initial_stream_state(
+            http_request,
+            canister_id,
+            &content_range_headers("bytes 0-0/1001"),
+            1,
+            false,
+        );
+
+        assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch"));
     }
 
     fn collect_frames(chunks: Vec<Result<Vec<u8>, AgentError>>) -> Vec<ResponseBodyStreamItem> {
