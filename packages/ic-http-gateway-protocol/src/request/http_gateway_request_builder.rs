@@ -22,6 +22,7 @@ pub struct HttpGatewayRequestBuilderArgs<'a> {
 pub struct HttpGatewayRequestBuilder<'a> {
     args: HttpGatewayRequestBuilderArgs<'a>,
     skip_verification: bool,
+    max_verified_streamed_body_size: Option<usize>,
 }
 
 impl<'a> HttpGatewayRequestBuilder<'a> {
@@ -29,11 +30,31 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
         Self {
             args,
             skip_verification: false,
+            max_verified_streamed_body_size: None,
         }
     }
 
     pub fn unsafe_set_skip_verification(&mut self, skip_verification: bool) -> &mut Self {
         self.skip_verification = skip_verification;
+
+        self
+    }
+
+    /// Sets the largest body, in bytes, of a response with a callback streaming strategy that is
+    /// collected so it can be verified.
+    ///
+    /// If set, a streamed body that ends within the limit is verified like any other body, and a
+    /// longer one is rejected unless verification is skipped, either with
+    /// [`Self::unsafe_set_skip_verification`] or certifiably by the canister. Up to this many
+    /// bytes, plus one streamed chunk, are held in memory for each such response.
+    ///
+    /// If not set (the default), streamed bodies are not collected and are served without
+    /// verification.
+    pub fn set_max_verified_streamed_body_size(
+        &mut self,
+        max_verified_streamed_body_size: Option<usize>,
+    ) -> &mut Self {
+        self.max_verified_streamed_body_size = max_verified_streamed_body_size;
 
         self
     }
@@ -44,6 +65,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             self.args.request_args.canister_request,
             self.args.request_args.canister_id,
             self.skip_verification,
+            self.max_verified_streamed_body_size,
         )
         .await
     }

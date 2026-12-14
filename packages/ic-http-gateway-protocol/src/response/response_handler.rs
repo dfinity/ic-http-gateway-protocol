@@ -20,17 +20,22 @@ use ic_utils::{
 // Limit the total number of calls to an HTTP Request loop to 1000 for now.
 static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 
-// Limit the total number of calls to an HTTP request look that can be verified
-static MAX_VERIFIED_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 4;
-
 // Limit the number of Stream Callbacks buffered
 static STREAM_CALLBACK_BUFFER: usize = 2;
 
 pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny>;
 
+/// Returns the body of `response`, following its callback streaming strategy if it has one.
+///
+/// If `max_verified_body_size` is set, a streamed body is collected until it ends or exceeds
+/// that many bytes. A body that ends within the limit is returned as a full body
+/// (`Either::Right`), so it can be verified. Otherwise, or if no limit is set, the body is
+/// returned as a stream (`Either::Left`) that starts with the bytes collected so far and
+/// cannot be verified.
 pub async fn get_body_and_streaming_body(
     agent: &Agent,
     response: &AgentResponseAny,
+    max_verified_body_size: Option<usize>,
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     // if we already have the full body, we can return it early
     let Some(StreamingStrategy::Callback(callback_strategy)) = response.streaming_strategy.clone()
@@ -40,45 +45,36 @@ pub async fn get_body_and_streaming_body(
         )));
     };
 
-    let (streamed_body, token) = create_stream(
-        agent.clone(),
-        callback_strategy.callback.clone(),
-        Some(callback_strategy.token),
-    )
-    .take(MAX_VERIFIED_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
-    .map(|x| async move { x })
-    .buffered(STREAM_CALLBACK_BUFFER)
-    .try_fold(
-        (vec![], None::<Token>),
-        |mut accum, (mut body, token)| async move {
-            accum.0.append(&mut body);
-            accum.1 = token;
+    let mut body = response.body.clone();
+    let mut token = Some(callback_strategy.token);
 
-            Ok(accum)
-        },
-    )
-    .await?;
-
-    let streamed_body = [response.body.clone(), streamed_body].concat();
-
-    // if we still have a token at this point,
-    // we were unable to collect the response within the allowed certified callback limit,
-    // fallback to uncertified streaming using what we've streamed so far as the initial body
-    if token.is_some() {
-        let body_stream = create_body_stream(
+    if let Some(max_body_size) = max_verified_body_size {
+        let mut chunks = std::pin::pin!(create_stream(
             agent.clone(),
-            callback_strategy.callback,
-            token,
-            streamed_body,
-        );
+            callback_strategy.callback.clone(),
+            token.clone(),
+        )
+        .take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT));
 
-        return Ok(HttpGatewayResponseBody::Left(body_stream));
-    };
+        while body.len() <= max_body_size {
+            let Some((mut chunk, next_token)) = chunks.try_next().await? else {
+                break;
+            };
+            body.append(&mut chunk);
+            token = next_token;
+        }
 
-    // if we no longer have a token at this point,
-    // we were able to collect the response within the allow certified callback limit,
-    // return this collected response as a standard response body so it will be verified
-    Ok(HttpGatewayResponseBody::Right(Full::from(streamed_body)))
+        // the whole body was collected within the limit,
+        // return it as a standard response body so it will be verified
+        if token.is_none() && body.len() <= max_body_size {
+            return Ok(HttpGatewayResponseBody::Right(Full::from(body)));
+        }
+    }
+
+    // fallback to uncertified streaming using what we've streamed so far as the initial body
+    let body_stream = create_body_stream(agent.clone(), callback_strategy.callback, token, body);
+
+    Ok(HttpGatewayResponseBody::Left(body_stream))
 }
 
 fn create_body_stream(
