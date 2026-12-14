@@ -7,7 +7,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full};
 use ic_agent::{Agent, AgentError};
 use ic_http_certification::{HttpRequest, HttpResponse, StatusCode};
-use ic_response_verification::MAX_VERIFICATION_VERSION;
+use ic_response_verification::{types::VerificationInfo, MAX_VERIFICATION_VERSION};
 use ic_utils::interfaces::http_request::HeaderField;
 use ic_utils::{
     call::SyncCall,
@@ -17,20 +17,25 @@ use ic_utils::{
     },
 };
 
-// Limit the total number of calls to an HTTP Request loop to 1000 for now.
-static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
-
-// Limit the total number of calls to an HTTP request look that can be verified
-static MAX_VERIFIED_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 4;
+// Limit the total number of calls made to stream the body of one response to 1000 for now.
+pub(crate) static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 
 // Limit the number of Stream Callbacks buffered
 static STREAM_CALLBACK_BUFFER: usize = 2;
 
 pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny>;
 
+/// Returns the body of `response`, following its callback streaming strategy if it has one.
+///
+/// If `max_verified_body_size` is set, a streamed body is collected until it ends or exceeds
+/// that many bytes. A body that ends within the limit is returned as a full body
+/// (`Either::Right`), so it can be verified. Otherwise, or if no limit is set, the body is
+/// returned as a stream (`Either::Left`) that starts with the bytes collected so far and
+/// cannot be verified.
 pub async fn get_body_and_streaming_body(
     agent: &Agent,
     response: &AgentResponseAny,
+    max_verified_body_size: Option<usize>,
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     // if we already have the full body, we can return it early
     let Some(StreamingStrategy::Callback(callback_strategy)) = response.streaming_strategy.clone()
@@ -40,45 +45,45 @@ pub async fn get_body_and_streaming_body(
         )));
     };
 
-    let (streamed_body, token) = create_stream(
-        agent.clone(),
-        callback_strategy.callback.clone(),
-        Some(callback_strategy.token),
-    )
-    .take(MAX_VERIFIED_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
-    .map(|x| async move { x })
-    .buffered(STREAM_CALLBACK_BUFFER)
-    .try_fold(
-        (vec![], None::<Token>),
-        |mut accum, (mut body, token)| async move {
-            accum.0.append(&mut body);
-            accum.1 = token;
+    let mut body = response.body.clone();
+    let mut token = Some(callback_strategy.token);
+    // Callbacks made to collect the body count towards the limit for the whole stream.
+    let mut callback_count = 0;
 
-            Ok(accum)
-        },
-    )
-    .await?;
-
-    let streamed_body = [response.body.clone(), streamed_body].concat();
-
-    // if we still have a token at this point,
-    // we were unable to collect the response within the allowed certified callback limit,
-    // fallback to uncertified streaming using what we've streamed so far as the initial body
-    if token.is_some() {
-        let body_stream = create_body_stream(
+    if let Some(max_body_size) = max_verified_body_size {
+        let mut chunks = std::pin::pin!(create_stream(
             agent.clone(),
-            callback_strategy.callback,
-            token,
-            streamed_body,
-        );
+            callback_strategy.callback.clone(),
+            token.clone(),
+        )
+        .take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT));
 
-        return Ok(HttpGatewayResponseBody::Left(body_stream));
-    };
+        while body.len() <= max_body_size {
+            let Some((mut chunk, next_token)) = chunks.try_next().await? else {
+                break;
+            };
+            callback_count += 1;
+            body.append(&mut chunk);
+            token = next_token;
+        }
 
-    // if we no longer have a token at this point,
-    // we were able to collect the response within the allow certified callback limit,
-    // return this collected response as a standard response body so it will be verified
-    Ok(HttpGatewayResponseBody::Right(Full::from(streamed_body)))
+        // the whole body was collected within the limit,
+        // return it as a standard response body so it will be verified
+        if token.is_none() && body.len() <= max_body_size {
+            return Ok(HttpGatewayResponseBody::Right(Full::from(body)));
+        }
+    }
+
+    // fallback to uncertified streaming using what we've streamed so far as the initial body
+    let body_stream = create_body_stream(
+        agent.clone(),
+        callback_strategy.callback,
+        token,
+        body,
+        MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - callback_count,
+    );
+
+    Ok(HttpGatewayResponseBody::Left(body_stream))
 }
 
 fn create_body_stream(
@@ -86,12 +91,14 @@ fn create_body_stream(
     callback: HttpRequestStreamingCallbackAny,
     token: Option<Token>,
     initial_body: Vec<u8>,
+    max_callback_count: usize,
 ) -> ResponseBodyStream {
-    let chunks_stream = create_stream(agent, callback, token).map_ok(|(body, _)| body);
+    let chunks_stream = create_stream(agent, callback, token)
+        .take(max_callback_count)
+        .map_ok(|(body, _)| body);
 
     let body_stream = stream::once(async move { Ok(initial_body) })
         .chain(chunks_stream)
-        .take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)
         .map(|x| async move { x })
         .buffered(STREAM_CALLBACK_BUFFER);
 
@@ -104,8 +111,8 @@ fn create_body_stream(
 /// DATA frame carries no information. Over HTTP/2 it would be sent as an empty DATA frame without
 /// the END_STREAM flag, so no empty DATA frames are emitted at all.
 ///
-/// This must be applied after `.take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT)`, so that
-/// skipped chunks still count towards the limit on the number of calls made to the canister.
+/// This must be applied after the limit on the number of calls made to the canister, so that
+/// skipped chunks still count towards it.
 fn chunks_to_frames<S>(chunks: S) -> impl Stream<Item = ResponseBodyStreamItem>
 where
     S: Stream<Item = Result<Vec<u8>, AgentError>>,
@@ -149,9 +156,15 @@ struct StreamState<'a> {
     pub total_length: usize,
     pub fetched_length: usize,
     pub skip_verification: bool,
+    /// The number of calls that can still be made to fetch further chunks.
+    pub remaining_calls: usize,
 }
 
-pub async fn get_206_stream_response_body_and_total_length(
+/// Turns the first chunk of a 206 response into a streaming body of the whole asset.
+///
+/// The first chunk must already be verified, and `response_headers` must only contain
+/// headers covered by its verification (see [get_206_trusted_headers]).
+pub(crate) async fn get_206_stream_response_body_and_total_length(
     agent: &Agent,
     http_request: HttpRequest<'static>,
     canister_id: Principal,
@@ -256,17 +269,60 @@ fn parse_content_range_header_str(
     }
 }
 
+/// Returns the headers of a 206 response that can be trusted to stitch it with other chunks.
+///
+/// If the response was not verified (`verification_info` is `None`), these are the received headers.
+/// Otherwise, these are only the headers certified with response verification v2 or later:
+/// v1 certifies neither the status code nor the headers, and v2 may skip certification
+/// or certify only some headers.
+pub(crate) fn get_206_trusted_headers(
+    response_headers: &[HeaderField<'static>],
+    verification_info: Option<&VerificationInfo>,
+) -> Vec<HeaderField<'static>> {
+    match verification_info {
+        None => response_headers.to_vec(),
+        Some(VerificationInfo {
+            verification_version,
+            response: Some(response),
+        }) if *verification_version >= 2 => response
+            .headers
+            .iter()
+            .map(|(name, value)| HeaderField(name.clone().into(), value.clone().into()))
+            .collect(),
+        Some(_) => vec![],
+    }
+}
+
 fn get_content_range_header_str(
     response_headers: &Vec<HeaderField<'static>>,
 ) -> Result<String, AgentError> {
-    for HeaderField(name, value) in response_headers {
-        if name.eq_ignore_ascii_case(http::header::CONTENT_RANGE.as_ref()) {
-            return Ok(value.to_string());
-        }
+    let mut values = response_headers
+        .iter()
+        .filter(|HeaderField(name, _)| {
+            name.eq_ignore_ascii_case(http::header::CONTENT_RANGE.as_ref())
+        })
+        .map(|HeaderField(_, value)| value.to_string());
+    match (values.next(), values.next()) {
+        (Some(value), None) => Ok(value),
+        (None, _) => Err(AgentError::InvalidHttpResponse(
+            "missing Content-Range header in 206 response, or it is not covered by response verification"
+                .to_string(),
+        )),
+        // Certification does not cover the order of headers, so the range would be ambiguous.
+        (Some(_), Some(_)) => Err(AgentError::InvalidHttpResponse(
+            "multiple Content-Range headers in 206 response".to_string(),
+        )),
     }
-    Err(AgentError::InvalidHttpResponse(
-        "missing Content-Range header in 206 response".to_string(),
-    ))
+}
+
+/// Returns whether the Content-Range header of a 206 response is covered by its verification.
+fn is_content_range_trusted(
+    response_headers: &Vec<HeaderField<'static>>,
+    verification_info: Option<&VerificationInfo>,
+) -> Result<bool, AgentError> {
+    let content_range = get_content_range_header_str(response_headers)?;
+    let trusted_headers = get_206_trusted_headers(response_headers, verification_info);
+    Ok(get_content_range_header_str(&trusted_headers).is_ok_and(|value| value == content_range))
 }
 
 fn get_content_range_values(
@@ -299,7 +355,38 @@ fn get_content_range_values(
             str_value, body_length
         )));
     }
+    // Every byte of a chunk must be new: overlapping chunks would let the canister make the
+    // gateway fetch and verify a full chunk for every (possibly single) byte delivered.
+    if range_values.range_begin < fetched_length {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "chunk overlaps already fetched data: range_begin={} is smaller than expected begin={}",
+            range_values.range_begin, fetched_length
+        )));
+    }
     Ok(range_values)
+}
+
+/// Checks that the rest of the asset can be fetched within `remaining_calls` calls if every
+/// further chunk is at least as large as this one.
+///
+/// This is a conservative policy: later chunks could be larger. But a stream of chunks that are
+/// too small for the rest of the asset would be cut off by the limit on the number of calls,
+/// so it is rejected as soon as a chunk is too small.
+fn check_chunk_length(
+    range_values: &ContentRangeValues,
+    remaining_calls: usize,
+) -> Result<(), AgentError> {
+    // `parse_content_range_header_str` guarantees that `range_begin <= range_end < total_length`.
+    let chunk_length = range_values.range_end - range_values.range_begin + 1;
+    let remaining_length = range_values.total_length - range_values.range_end - 1;
+    if remaining_length > chunk_length.saturating_mul(remaining_calls) {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "chunk length={} is too small to fetch the remaining {} bytes within {} calls \
+            with chunks that are not larger",
+            chunk_length, remaining_length, remaining_calls
+        )));
+    }
+    Ok(())
 }
 
 fn get_initial_stream_state<'a>(
@@ -310,6 +397,9 @@ fn get_initial_stream_state<'a>(
     skip_verification: bool,
 ) -> Result<StreamState<'a>, AgentError> {
     let range_values = get_content_range_values(response_headers, 0, initial_body_length)?;
+    // The initial body counts towards the limit on the number of calls for the stream.
+    let remaining_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+    check_chunk_length(&range_values, remaining_calls)?;
 
     Ok(StreamState {
         http_request,
@@ -320,6 +410,7 @@ fn get_initial_stream_state<'a>(
             .saturating_sub(range_values.range_begin)
             + 1,
         skip_verification,
+        remaining_calls,
     })
 }
 
@@ -328,7 +419,10 @@ fn create_206_body_stream(
     stream_state: StreamState<'static>,
     initial_body: Vec<u8>,
 ) -> ResponseBodyStream {
-    let chunks_stream = create_206_stream(agent, Some(stream_state)).map_ok(|(body, _)| body);
+    // Request further chunks only if the initial body does not already cover the whole asset.
+    let maybe_stream_state =
+        (stream_state.fetched_length < stream_state.total_length).then_some(stream_state);
+    let chunks_stream = create_206_stream(agent, maybe_stream_state).map_ok(|(body, _)| body);
 
     let body_stream = stream::once(async move { Ok(initial_body) })
         .chain(chunks_stream)
@@ -374,6 +468,20 @@ fn create_206_stream(
                 Ok((response,)) => response,
                 Err(e) => return Err(e),
             };
+            // Only a 206 response without a streaming strategy can be a chunk, so check this
+            // before parsing its Content-Range header.
+            if agent_response.streaming_strategy.is_some() {
+                return Err(AgentError::InvalidHttpResponse(
+                    "unexpected StreamingStrategy".to_string(),
+                ));
+            }
+
+            if agent_response.status_code != StatusCode::PARTIAL_CONTENT.as_u16() {
+                return Err(AgentError::InvalidHttpResponse(format!(
+                    "unexpected status code {} for a chunk starting at {}",
+                    agent_response.status_code, stream_state.fetched_length
+                )));
+            }
             let range_values = get_content_range_values(
                 &agent_response.headers,
                 stream_state.fetched_length,
@@ -385,6 +493,8 @@ fn create_206_stream(
                     range_values.total_length, stream_state.total_length
                 )));
             }
+            let remaining_calls = stream_state.remaining_calls.saturating_sub(1);
+            check_chunk_length(&range_values, remaining_calls)?;
             let new_bytes_begin = stream_state
                 .fetched_length
                 .saturating_sub(range_values.range_begin);
@@ -394,20 +504,8 @@ fn create_206_stream(
                 + 1;
             let current_fetched_length = stream_state.fetched_length + chunk_length;
             // Verify the chunk from the range response.
-            if agent_response.streaming_strategy.is_some() {
-                return Err(AgentError::InvalidHttpResponse(
-                    "unexpected StreamingStrategy".to_string(),
-                ));
-            }
-
-            let Ok(status_code) = StatusCode::from_u16(agent_response.status_code) else {
-                return Err(AgentError::InvalidHttpResponse(format!(
-                    "Invalid canister response status code: {}",
-                    agent_response.status_code
-                )));
-            };
             let response = HttpResponse::builder()
-                .with_status_code(status_code)
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
                 .with_headers(
                     agent_response
                         .headers
@@ -427,10 +525,17 @@ fn create_206_stream(
                 stream_state.skip_verification,
             );
 
-            if let Err(e) = validation_result {
-                return Err(AgentError::InvalidHttpResponse(format!(
+            let verification_info = validation_result.map_err(|e| {
+                AgentError::InvalidHttpResponse(format!(
                     "CertificateVerificationFailed for a chunk starting at {}, error: {}",
                     stream_state.fetched_length, e
+                ))
+            })?;
+            // The Content-Range header used above must be covered by the verification of the chunk.
+            if !is_content_range_trusted(&agent_response.headers, verification_info.as_ref())? {
+                return Err(AgentError::InvalidHttpResponse(format!(
+                    "uncertified Content-Range header for a chunk starting at {}",
+                    stream_state.fetched_length
                 )));
             }
             let Some(new_bytes) = agent_response.body.get(new_bytes_begin..) else {
@@ -442,6 +547,7 @@ fn create_206_stream(
             let maybe_new_state = if current_fetched_length < stream_state.total_length {
                 Some(StreamState {
                     fetched_length: current_fetched_length,
+                    remaining_calls,
                     ..stream_state
                 })
             } else {
@@ -540,6 +646,10 @@ mod tests {
         assert_eq!(state.fetched_length, 3);
         assert_eq!(state.total_length, 10);
         assert_eq!(state.skip_verification, skip_verification);
+        assert_eq!(
+            state.remaining_calls,
+            MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1
+        );
     }
 
     #[test]
@@ -623,7 +733,6 @@ mod tests {
         let inputs = [
             ("bytes 0-9/1000", 0, 10),
             ("bytes 100-149/1000", 100, 50),
-            ("bytes 90-149/1000", 100, 60), // overlaps with the already fetched bytes
             ("bytes 999-999/1000", 999, 1),
         ];
         for (header, fetched_length, body_length) in inputs {
@@ -659,6 +768,498 @@ mod tests {
                 body_length,
             );
             assert_matches!(result, Err(e) if format!("{}", e).contains("does not match body length"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_content_range_values_with_overlapping_chunk() {
+        // (Content-Range, fetched_length, body_length)
+        let inputs = [
+            ("bytes 90-149/1000", 100, 60),
+            ("bytes 0-100/1000", 100, 101),
+            // a maximum-size chunk that contributes a single new byte
+            ("bytes 0-1999999/1000000000", 1999999, 2000000),
+        ];
+        for (header, fetched_length, body_length) in inputs {
+            let result = get_content_range_values(
+                &content_range_headers(header),
+                fetched_length,
+                body_length,
+            );
+            assert_matches!(result, Err(e) if format!("{}", e).contains("chunk overlaps already fetched data"));
+        }
+    }
+
+    fn check_chunk_length_for(header: &str, remaining_calls: usize) -> Result<(), AgentError> {
+        check_chunk_length(&parse_content_range_header_str(header)?, remaining_calls)
+    }
+
+    #[test]
+    fn should_accept_chunks_that_can_reach_total_length() {
+        let max_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+        // (Content-Range, remaining_calls)
+        let inputs = [
+            ("bytes 0-9/1000", max_calls),
+            ("bytes 0-0/1000", max_calls), // just large enough to reach the total within the limit
+            ("bytes 4999-4999/5000", 0),   // the last chunk may be small
+            ("bytes 10-19/50", 3),         // just large enough for the remaining calls
+            // uneven chunks: a small chunk is fine if little is left to fetch
+            ("bytes 0-998/1001", max_calls),
+            ("bytes 999-999/1001", max_calls - 1),
+        ];
+        for (header, remaining_calls) in inputs {
+            let result = check_chunk_length_for(header, remaining_calls);
+            assert!(
+                result.is_ok(),
+                "unexpected error for '{header}': {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fail_check_chunk_length_with_unreachable_total_length() {
+        let max_calls = MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1;
+        // (Content-Range, remaining_calls)
+        let inputs = [
+            ("bytes 0-0/1001", max_calls),
+            ("bytes 100-100/1000000", max_calls),
+            ("bytes 0-999/2000000", max_calls),
+            ("bytes 10-19/51", 3),
+            ("bytes 10-10/1000", 0),
+        ];
+        for (header, remaining_calls) in inputs {
+            let result = check_chunk_length_for(header, remaining_calls);
+            assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_initial_stream_state_with_unreachable_total_length() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+        let result = get_initial_stream_state(
+            http_request,
+            canister_id,
+            &content_range_headers("bytes 0-0/1001"),
+            1,
+            false,
+        );
+
+        assert_matches!(result, Err(e) if format!("{}", e).contains("is too small to fetch"));
+    }
+
+    fn verification_info(
+        verification_version: u16,
+        certified_headers: Option<Vec<(&str, &str)>>,
+    ) -> VerificationInfo {
+        VerificationInfo {
+            verification_version,
+            response: certified_headers.map(|headers| {
+                ic_response_verification::types::VerifiedResponse {
+                    status_code: (verification_version >= 2).then_some(206),
+                    headers: headers
+                        .into_iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                    body: vec![1, 2, 3],
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn should_use_received_content_range_header_without_verification() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+        let trusted_headers = get_206_trusted_headers(&content_range_headers("bytes 0-2/10"), None);
+        let state = get_initial_stream_state(http_request, canister_id, &trusted_headers, 3, true)
+            .expect("failed constructing StreamState");
+        assert_eq!(state.fetched_length, 3);
+        assert_eq!(state.total_length, 10);
+    }
+
+    #[test]
+    fn should_only_use_certified_content_range_header() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+        // The received Content-Range header claims a larger total length than the certified one.
+        let received_headers = content_range_headers("bytes 0-2/10");
+        let info = verification_info(
+            2,
+            Some(vec![
+                ("content-range", "bytes 0-2/3"),
+                ("content-type", "text/plain"),
+            ]),
+        );
+        let trusted_headers = get_206_trusted_headers(&received_headers, Some(&info));
+        let state = get_initial_stream_state(http_request, canister_id, &trusted_headers, 3, false)
+            .expect("failed constructing StreamState");
+        assert_eq!(state.fetched_length, 3);
+        assert_eq!(state.total_length, 3);
+    }
+
+    #[test]
+    fn should_fail_get_initial_stream_state_with_uncertified_content_range_header() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+        let received_headers = content_range_headers("bytes 0-2/10");
+        let infos = [
+            // v1 certifies neither the status code nor the headers.
+            verification_info(1, Some(vec![])),
+            // v2, with certification skipped.
+            verification_info(2, None),
+            // v2, with the Content-Range header excluded from certification.
+            verification_info(2, Some(vec![("content-type", "text/plain")])),
+        ];
+        for info in infos {
+            let trusted_headers = get_206_trusted_headers(&received_headers, Some(&info));
+            let result = get_initial_stream_state(
+                http_request.clone(),
+                canister_id,
+                &trusted_headers,
+                3,
+                false,
+            );
+            assert_matches!(result, Err(e) if format!("{}", e).contains("missing Content-Range header"));
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_request_more_chunks_when_initial_body_is_complete() {
+        // Any request to this agent would fail, so the stream must not make one.
+        let agent = Agent::builder()
+            .with_url("http://127.0.0.1:1")
+            .build()
+            .expect("failed building agent");
+        let stream_state = StreamState {
+            http_request: HttpRequest::get("http://example.com/some_file").build(),
+            canister_id: Principal::from_slice(&[1, 2, 3, 4]),
+            total_length: 3,
+            fetched_length: 3,
+            skip_verification: false,
+            remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+        };
+        let frames = BodyExt::collect(create_206_body_stream(agent, stream_state, vec![1, 2, 3]))
+            .await
+            .expect("unexpected error in body stream")
+            .to_bytes();
+        assert_eq!(frames, Bytes::from_static(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn should_fail_get_content_range_values_with_multiple_content_range_headers() {
+        let headers = vec![
+            HeaderField(Cow::from("content-range"), Cow::from("bytes 0-2/3")),
+            HeaderField(Cow::from("Content-Range"), Cow::from("bytes 0-2/6")),
+        ];
+        let result = get_content_range_values(&headers, 0, 3);
+        assert_matches!(result, Err(e) if format!("{}", e).contains("multiple Content-Range headers"));
+    }
+
+    #[test]
+    fn should_check_that_content_range_header_is_trusted() {
+        let received_headers = content_range_headers("bytes 3-5/6");
+        // (verification info, expected result)
+        let inputs = [
+            // verification was skipped
+            (None, true),
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-range", "bytes 3-5/6")]),
+                )),
+                true,
+            ),
+            // the certified value differs from the received one
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-range", "bytes 0-5/6")]),
+                )),
+                false,
+            ),
+            // v1 certifies neither the status code nor the headers
+            (Some(verification_info(1, Some(vec![]))), false),
+            // v2, with certification skipped
+            (Some(verification_info(2, None)), false),
+            // v2, with the Content-Range header excluded from certification
+            (
+                Some(verification_info(
+                    2,
+                    Some(vec![("content-type", "text/plain")]),
+                )),
+                false,
+            ),
+        ];
+        for (info, expected) in inputs {
+            let result = is_content_range_trusted(&received_headers, info.as_ref());
+            assert_matches!(result, Ok(trusted) if trusted == expected, "{info:?}");
+        }
+    }
+
+    mod continuation {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use ic_http_certification::{
+            DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
+        };
+        use std::sync::atomic::Ordering;
+
+        const CONTENT_RANGE: &str = "bytes 3-5/6";
+
+        /// How the chunk that the replica returns is certified.
+        enum Certification {
+            None,
+            V1,
+            V2(DefaultResponseCertification<'static>),
+            V2Skip,
+        }
+
+        /// Streams an asset of 6 bytes whose first 3 bytes were already fetched, while the
+        /// replica answers the request for the remaining bytes with the given chunk.
+        async fn stream_continuation(
+            status_code: u16,
+            certification: Certification,
+            skip_verification: bool,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::from_u16(status_code).unwrap())
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            match certification {
+                Certification::None => {}
+                Certification::V1 => certifier.certify_v1("/some_file", &mut chunk),
+                Certification::V2(response_certification) => {
+                    let cel_expr = DefaultCelBuilder::response_only_certification()
+                        .with_response_certification(response_certification)
+                        .build();
+                    let cel_expr = DefaultCelExpression::ResponseOnly(cel_expr);
+                    certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                }
+                Certification::V2Skip => {
+                    certifier.certify_v2(&request, &mut chunk, &DefaultCelExpression::Skip)
+                }
+            }
+            stream_encoded_continuation(&certifier, canister_id, chunk, skip_verification).await
+        }
+
+        /// Streams the second half of a 6-byte asset, which `chunk` is the reply for.
+        async fn stream_encoded_continuation(
+            certifier: &TestCertifier,
+            canister_id: Principal,
+            chunk: HttpResponse<'static>,
+            skip_verification: bool,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            let chunk = encode_http_response(&chunk);
+            let replica = MockReplica::new(move |_| chunk.clone());
+
+            let stream_state = StreamState {
+                http_request: HttpRequest::get("/some_file").build(),
+                canister_id,
+                total_length: 6,
+                fetched_length: 3,
+                skip_verification,
+                remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+            };
+            let agent = replica.agent(certifier.root_key());
+            let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
+                .into_data_stream()
+                .collect::<Vec<_>>()
+                .await;
+            (chunks, replica.calls.load(Ordering::SeqCst))
+        }
+
+        /// Streams, without verification, an asset that the replica splits into chunks of
+        /// `chunk_lengths` bytes, starting from the first chunk.
+        async fn stream_chunked_asset(
+            chunk_lengths: &[usize],
+        ) -> (Vec<u8>, Result<Vec<Bytes>, AgentError>, usize) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let total_length = chunk_lengths.iter().sum::<usize>();
+            let asset = (0..total_length).map(|i| i as u8).collect::<Vec<_>>();
+            // the length of the chunk that starts at each offset
+            let mut chunk_lengths_by_begin = std::collections::HashMap::new();
+            let mut begin = 0;
+            for length in chunk_lengths {
+                chunk_lengths_by_begin.insert(begin, *length);
+                begin += length;
+            }
+
+            let replica = {
+                let asset = asset.clone();
+                MockReplica::new(move |query| {
+                    let range = query
+                        .windows(6)
+                        .position(|w| w == b"bytes=")
+                        .expect("missing Range header");
+                    let begin = query[range + 6..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .fold(0, |n, b| n * 10 + usize::from(b - b'0'));
+                    let length = chunk_lengths_by_begin[&begin];
+                    let chunk = HttpResponse::builder()
+                        .with_status_code(StatusCode::PARTIAL_CONTENT)
+                        .with_headers(vec![(
+                            "Content-Range".to_string(),
+                            format!("bytes {}-{}/{}", begin, begin + length - 1, asset.len()),
+                        )])
+                        .with_body(asset[begin..begin + length].to_vec())
+                        .build();
+                    encode_http_response(&chunk)
+                })
+            };
+
+            let first_length = chunk_lengths[0];
+            let first_content_range = format!("bytes 0-{}/{}", first_length - 1, total_length);
+            let result = match get_initial_stream_state(
+                HttpRequest::get("/some_file").build(),
+                canister_id,
+                &content_range_headers(&first_content_range),
+                first_length,
+                true,
+            ) {
+                Err(e) => Err(e),
+                Ok(stream_state) => {
+                    let agent = replica.agent(TestCertifier::new(canister_id).root_key());
+                    create_206_body_stream(agent, stream_state, asset[..first_length].to_vec())
+                        .into_data_stream()
+                        .try_collect::<Vec<_>>()
+                        .await
+                }
+            };
+            (asset, result, replica.calls.load(Ordering::SeqCst))
+        }
+
+        #[tokio::test]
+        async fn should_stream_chunks_until_the_last_call() {
+            let inputs = [
+                // the last chunk is fetched with the last call allowed
+                vec![1; MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT],
+                // uneven chunks
+                vec![999, 1, 1],
+            ];
+            for chunk_lengths in inputs {
+                let (asset, result, calls) = stream_chunked_asset(&chunk_lengths).await;
+
+                let chunks = result.expect("unexpected error in body stream");
+                assert_eq!(chunks.concat(), asset);
+                assert_eq!(calls, chunk_lengths.len() - 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_chunk_too_small_for_the_remaining_calls() {
+            let inputs = [
+                // the initial chunk is large enough, but the next one is not
+                vec![5000, 1, 4999],
+                // the remaining calls decrease with every call: 1000 bytes are left after the
+                // first chunk, which 1-byte chunks could only fetch without the first call
+                [vec![2], vec![1; 1000]].concat(),
+            ];
+            for chunk_lengths in inputs {
+                let (_, result, calls) = stream_chunked_asset(&chunk_lengths).await;
+
+                assert_matches!(result, Err(e) if e.to_string().contains("is too small to fetch"));
+                assert_eq!(calls, 1);
+            }
+        }
+
+        fn assert_stitched(chunks: &[Result<Bytes, AgentError>]) {
+            assert_matches!(chunks, [Ok(first), Ok(second)]
+                if first[..] == [1, 2, 3] && second[..] == [4, 5, 6]);
+        }
+
+        fn assert_rejected(chunks: &[Result<Bytes, AgentError>], error: &str) {
+            assert_matches!(chunks, [Ok(first), Err(e)]
+                if first[..] == [1, 2, 3] && e.to_string().contains(error), "{chunks:?}");
+        }
+
+        #[tokio::test]
+        async fn should_stitch_continuation_if_verification_is_skipped() {
+            let (chunks, calls) = stream_continuation(206, Certification::None, true).await;
+
+            assert_stitched(&chunks);
+            assert_eq!(calls, 1);
+        }
+
+        #[tokio::test]
+        async fn should_stitch_continuation_with_certified_content_range_header() {
+            let certifications = [
+                DefaultResponseCertification::certified_response_headers(vec!["content-range"]),
+                DefaultResponseCertification::response_header_exclusions(vec![]),
+            ];
+            for response_certification in certifications {
+                let (chunks, calls) =
+                    stream_continuation(206, Certification::V2(response_certification), false)
+                        .await;
+
+                assert_stitched(&chunks);
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_uncertified_content_range_header() {
+            let certifications = [
+                // v1 certifies neither the status code nor the headers
+                Certification::V1,
+                Certification::V2Skip,
+                Certification::V2(DefaultResponseCertification::certified_response_headers(
+                    vec![],
+                )),
+                Certification::V2(DefaultResponseCertification::response_header_exclusions(
+                    vec!["content-range"],
+                )),
+            ];
+            for certification in certifications {
+                let (chunks, calls) = stream_continuation(206, certification, false).await;
+
+                assert_rejected(&chunks, "uncertified Content-Range header");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_unexpected_status_code() {
+            for skip_verification in [true, false] {
+                let (chunks, calls) =
+                    stream_continuation(200, Certification::None, skip_verification).await;
+
+                assert_rejected(&chunks, "unexpected status code 200");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_unexpected_status_code_before_parsing_range() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            // a canister that ignores the Range header and returns the whole asset
+            let chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(vec![1, 2, 3, 4, 5, 6])
+                .build();
+
+            for skip_verification in [true, false] {
+                let (chunks, calls) = stream_encoded_continuation(
+                    &certifier,
+                    canister_id,
+                    chunk.clone(),
+                    skip_verification,
+                )
+                .await;
+
+                assert_rejected(&chunks, "unexpected status code 200");
+                assert_eq!(calls, 1);
+            }
         }
     }
 
