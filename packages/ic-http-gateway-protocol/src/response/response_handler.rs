@@ -18,7 +18,7 @@ use ic_utils::{
 };
 
 // Limit the total number of calls made to stream the body of one response to 1000 for now.
-static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
+pub(crate) static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 
 // Limit the number of Stream Callbacks buffered
 static STREAM_CALLBACK_BUFFER: usize = 2;

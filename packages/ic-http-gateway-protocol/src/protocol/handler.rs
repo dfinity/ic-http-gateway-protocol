@@ -3,7 +3,7 @@ use crate::{
     get_206_stream_response_body_and_total_length, get_body_and_streaming_body, AgentResponseAny,
     CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
     HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
-    ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME, MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -257,8 +257,8 @@ pub async fn process_request(
             skip_verification,
         );
 
-        // The size limit that a streamed body exceeds, if it is too long to be verified. Then only
-        // its initial part was verified above.
+        // The size limit for verified streamed bodies, if the streamed body could not be collected
+        // within it and the limit on callbacks. Then only its initial part was verified above.
         let max_size_exceeded = match &response_body {
             Either::Left(_) => max_verified_streamed_body_size,
             Either::Right(_) => None,
@@ -268,9 +268,10 @@ pub async fn process_request(
             Err(e) => {
                 let message = match max_size_exceeded {
                     Some(max_size) => format!(
-                        "Response verification failed: the streamed response body is longer than \
-                        {max_size} bytes, the limit for verified streamed bodies, so only its \
-                        initial part could be verified: {e}"
+                        "Response verification failed: the streamed response body could not be \
+                        collected within {max_size} bytes and \
+                        {MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT} callbacks, the limits for \
+                        verified streamed bodies, so only its initial part could be verified: {e}"
                     ),
                     None => format!("Response verification failed: {}", e),
                 };
@@ -294,8 +295,10 @@ pub async fn process_request(
                     .is_none_or(|info| info.verification_version >= 2 && info.response.is_none());
                 if let Some(max_size) = max_size_exceeded.filter(|_| !is_verification_skipped) {
                     let e = AgentError::InvalidHttpResponse(format!(
-                        "Streamed response body is too long to be verified: it is longer than \
-                        {max_size} bytes, the limit for verified streamed bodies"
+                        "Streamed response body is too long to be verified: it could not be \
+                        collected within {max_size} bytes and \
+                        {MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT} callbacks, the limits for \
+                        verified streamed bodies"
                     ));
                     return HttpGatewayResponse {
                         canister_response: create_err_response(
@@ -829,7 +832,7 @@ mod tests {
             assert_matches::assert_matches!(
                 &response.metadata.internal_error,
                 Some(e) if e.to_string().contains("too long to be verified")
-                    && e.to_string().contains("the limit for verified streamed bodies")
+                    && e.to_string().contains("the limits for verified streamed bodies")
             );
         }
 
@@ -998,10 +1001,29 @@ mod tests {
                 );
                 let message = String::from_utf8(collect_body(response).await).unwrap();
                 assert!(
-                    message.contains(&format!("longer than {max_size} bytes")),
+                    message.contains(&format!("within {max_size} bytes and 1000 callbacks")),
                     "{message}"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn should_mention_callback_limit_if_streamed_body_needs_too_many_callbacks() {
+            // the body stays within the size limit, but does not end within 1000 callbacks
+            let (response, callback_calls) = request_certified_streamed_response(
+                usize::MAX,
+                INITIAL_BODY,
+                Some(usize::MAX),
+                certify(2),
+            )
+            .await;
+
+            assert_rejected_as_too_long(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(e) if e.to_string().contains("1000 callbacks")
+            );
+            assert_eq!(callback_calls, 1000);
         }
 
         #[tokio::test]
