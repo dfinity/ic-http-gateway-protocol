@@ -180,6 +180,16 @@ pub async fn process_request(
                 callback_strategy.callback.0.principal, canister_id
             )))
         }
+        // A 206 response to a non-range request is stitched with further Range requests, so,
+        // like those, it must not stream its body with callbacks.
+        Some(StreamingStrategy::Callback(_))
+            if agent_response.status_code == StatusCode::PARTIAL_CONTENT.as_u16()
+                && !is_range_request =>
+        {
+            Err(AgentError::InvalidHttpResponse(
+                "unexpected StreamingStrategy in 206 response".to_string(),
+            ))
+        }
         _ => {
             get_body_and_streaming_body(agent, &agent_response, max_verified_streamed_body_size)
                 .await
@@ -904,6 +914,33 @@ mod tests {
 
                 assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
                 assert_eq!(body, streamed_body(999));
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_streaming_callback_for_206_response() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            for skip_verification in [false, true] {
+                for max_size in [None, Some(usize::MAX)] {
+                    let replica = Arc::new(MockReplica {
+                        callback_principal: canister_id,
+                        callbacks_with_token: 2,
+                        callback_calls: AtomicUsize::new(0),
+                        status_code: 206,
+                        headers: vec![("Content-Range".to_string(), "bytes 0-10/100".to_string())],
+                    });
+                    let response =
+                        send_request(&replica, canister_id, None, skip_verification, max_size)
+                            .await;
+
+                    assert_rejected(&response);
+                    assert_matches::assert_matches!(
+                        &response.metadata.internal_error,
+                        Some(e) if e.to_string().contains("unexpected StreamingStrategy")
+                    );
+                    assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+                }
             }
         }
 
