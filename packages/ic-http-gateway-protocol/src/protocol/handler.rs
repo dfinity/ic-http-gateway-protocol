@@ -170,6 +170,36 @@ pub async fn process_request(
         agent_response
     };
 
+    // Only the update call reply itself is certified. Streaming callbacks are fetched with
+    // uncertified query calls, so they can never be verified. Like other streamed bodies that
+    // cannot be verified, they are rejected if a size limit for verified streamed bodies is set,
+    // unless verification is explicitly skipped.
+    if is_update_call
+        && !skip_verification
+        && max_verified_streamed_body_size.is_some()
+        && matches!(
+            agent_response.streaming_strategy,
+            Some(StreamingStrategy::Callback(_))
+        )
+    {
+        let e = AgentError::InvalidHttpResponse(
+            "Streamed body of a response to an update call cannot be verified: its streaming \
+            callbacks are uncertified query calls"
+                .to_string(),
+        );
+        return HttpGatewayResponse {
+            canister_response: create_err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Response verification failed: {}", e),
+            ),
+            metadata: HttpGatewayResponseMetadata {
+                upgraded_to_update_call: true,
+                response_verification_version: None,
+                internal_error: Some(e.into()),
+            },
+        };
+    }
+
     // The streaming callback is taken from the response, which is not certified at this point,
     // so only allow callbacks to the canister that is being served.
     let response_body = match &agent_response.streaming_strategy {
@@ -219,7 +249,9 @@ pub async fn process_request(
     let is_unverified_stream_allowed =
         max_verified_streamed_body_size.is_none() && matches!(response_body, Either::Left(_));
 
-    // There is no need to verify the response if the request was upgraded to an update call.
+    // There is no need to verify the response if the request was upgraded to an update call,
+    // because the update call reply is certified. Streaming callbacks were only made for it
+    // (see above) if verification is skipped or no size limit for verified streamed bodies is set.
     let validation_info = if !is_update_call && !is_unverified_stream_allowed {
         // Streamed bodies are only verified if they fit within the configured size limit.
         // Verifying longer streams would require to join all the chunks and this could
@@ -586,7 +618,7 @@ mod tests {
 
     mod streaming {
         use super::*;
-        use crate::test_utils::{cbor_query_reply, TestCertifier};
+        use crate::test_utils::{cbor_query_reply, certified_call_reply, TestCertifier};
         use candid::{Encode, Func};
         use ic_agent::agent::HttpService;
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
@@ -607,8 +639,11 @@ mod tests {
         const CHUNK: &[u8] = b"chunk";
 
         /// A replica that answers every query without signing it: `http_request` with a small
-        /// response that uses a callback streaming strategy, and the callback with `CHUNK` and a
-        /// new token for the first `callbacks_with_token` calls.
+        /// response that uses a callback streaming strategy (if `streaming` is set), and the
+        /// callback with `CHUNK` and a new token for the first `callbacks_with_token` calls.
+        ///
+        /// If `upgrade` is set, the response to `http_request` asks for an upgrade to an update
+        /// call, which the replica answers with the same response, with a certificate.
         #[derive(Debug)]
         struct MockReplica {
             callback_principal: Principal,
@@ -616,9 +651,49 @@ mod tests {
             callback_calls: AtomicUsize,
             status_code: u16,
             headers: Vec<(String, String)>,
+            streaming: bool,
+            upgrade: bool,
+            update_calls: AtomicUsize,
         }
 
         impl MockReplica {
+            fn http_response(&self, upgrade: Option<bool>) -> Vec<u8> {
+                Encode!(
+                    &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
+                        status_code: self.status_code,
+                        headers: self
+                            .headers
+                            .iter()
+                            .map(|(name, value)| HeaderField(
+                                name.clone().into(),
+                                value.clone().into()
+                            ))
+                            .collect(),
+                        body: INITIAL_BODY.to_vec(),
+                        streaming_strategy: self.streaming.then(|| {
+                            StreamingStrategy::Callback(CallbackStrategy {
+                                callback: HttpRequestStreamingCallback(
+                                    Func {
+                                        principal: self.callback_principal,
+                                        method: CALLBACK_METHOD.to_string(),
+                                    },
+                                    PhantomData,
+                                ),
+                                token: "0".to_string(),
+                            })
+                        }),
+                        upgrade,
+                    }
+                )
+                .unwrap()
+            }
+
+            /// Answers an update call to `http_request_update` with a certified reply.
+            fn update_reply(&self, body: &[u8]) -> Vec<u8> {
+                self.update_calls.fetch_add(1, Ordering::SeqCst);
+                certified_call_reply(body, &self.http_response(None))
+            }
+
             fn reply(&self, url: &str, body: &[u8]) -> Vec<u8> {
                 assert!(url.ends_with("/query"), "unexpected request to {url}");
                 let is_callback = body
@@ -633,34 +708,7 @@ mod tests {
                     })
                     .unwrap()
                 } else {
-                    Encode!(
-                        &AgentResponse::<String, HttpRequestStreamingCallback<String>> {
-                            status_code: self.status_code,
-                            headers: self
-                                .headers
-                                .iter()
-                                .map(|(name, value)| HeaderField(
-                                    name.clone().into(),
-                                    value.clone().into()
-                                ))
-                                .collect(),
-                            body: INITIAL_BODY.to_vec(),
-                            streaming_strategy: Some(StreamingStrategy::Callback(
-                                CallbackStrategy {
-                                    callback: HttpRequestStreamingCallback(
-                                        Func {
-                                            principal: self.callback_principal,
-                                            method: CALLBACK_METHOD.to_string(),
-                                        },
-                                        PhantomData,
-                                    ),
-                                    token: "0".to_string(),
-                                }
-                            )),
-                            upgrade: None,
-                        }
-                    )
-                    .unwrap()
+                    self.http_response(self.upgrade.then_some(true))
                 }
             }
         }
@@ -684,6 +732,10 @@ mod tests {
             {
                 Box::pin(async move {
                     let request = req()?;
+                    if request.uri().path().ends_with("/call") {
+                        let reply = self.update_reply(request.body());
+                        return Ok(http::Response::new(Bytes::from(reply)));
+                    }
                     let arg = self.reply(&request.uri().to_string(), request.body());
                     Ok(http::Response::new(Bytes::from(cbor_query_reply(&arg))))
                 })
@@ -708,6 +760,9 @@ mod tests {
                 callback_calls: AtomicUsize::new(0),
                 status_code: 302,
                 headers: vec![("Location".to_string(), "https://evil.com".to_string())],
+                streaming: true,
+                upgrade: false,
+                update_calls: AtomicUsize::new(0),
             });
             let response = send_request(
                 &replica,
@@ -771,6 +826,9 @@ mod tests {
                 callback_calls: AtomicUsize::new(0),
                 status_code: 200,
                 headers: response.headers().to_vec(),
+                streaming: true,
+                upgrade: false,
+                update_calls: AtomicUsize::new(0),
             });
             let response = send_request(
                 &replica,
@@ -867,6 +925,80 @@ mod tests {
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 3);
         }
 
+        /// Requests a response that is upgraded to an update call, whose certified reply streams
+        /// its body with callbacks if `streaming` is set.
+        async fn request_upgraded_response(
+            streaming: bool,
+            skip_verification: bool,
+            max_verified_streamed_body_size: Option<usize>,
+        ) -> (HttpGatewayResponse, Arc<MockReplica>) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let replica = Arc::new(MockReplica {
+                callback_principal: canister_id,
+                callbacks_with_token: 2,
+                callback_calls: AtomicUsize::new(0),
+                status_code: 200,
+                headers: vec![],
+                streaming,
+                upgrade: true,
+                update_calls: AtomicUsize::new(0),
+            });
+            let root_key = TestCertifier::new(canister_id).root_key();
+            let response = send_request(
+                &replica,
+                canister_id,
+                Some(root_key),
+                skip_verification,
+                max_verified_streamed_body_size,
+            )
+            .await;
+            (response, replica)
+        }
+
+        #[tokio::test]
+        async fn should_reject_streamed_update_response_with_size_limit() {
+            for max_size in [INITIAL_BODY.len(), usize::MAX] {
+                let (response, replica) =
+                    request_upgraded_response(true, false, Some(max_size)).await;
+
+                assert_rejected(&response);
+                assert!(response.metadata.upgraded_to_update_call);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(e) if e.to_string().contains("response to an update call cannot be verified")
+                );
+                assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_update_response_without_size_limit_or_verification() {
+            for (skip_verification, max_size) in [(false, None), (true, None), (true, Some(0))] {
+                let (response, replica) =
+                    request_upgraded_response(true, skip_verification, max_size).await;
+
+                assert_eq!(response.canister_response.status(), StatusCode::OK);
+                assert!(response.metadata.upgraded_to_update_call);
+                assert!(response.metadata.internal_error.is_none());
+                assert_eq!(response.metadata.response_verification_version, None);
+                assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(collect_body(response).await, streamed_body(2));
+            }
+        }
+
+        #[tokio::test]
+        async fn should_serve_update_response_without_streaming_strategy_with_size_limit() {
+            let (response, replica) = request_upgraded_response(false, false, Some(0)).await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert!(response.metadata.upgraded_to_update_call);
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(collect_body(response).await, INITIAL_BODY);
+        }
+
         #[tokio::test]
         async fn should_limit_number_of_callbacks_without_size_limit() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
@@ -907,6 +1039,9 @@ mod tests {
                         callback_calls: AtomicUsize::new(0),
                         status_code: 206,
                         headers: vec![("Content-Range".to_string(), "bytes 0-10/100".to_string())],
+                        streaming: true,
+                        upgrade: false,
+                        update_calls: AtomicUsize::new(0),
                     });
                     let response =
                         send_request(&replica, canister_id, None, skip_verification, max_size)
@@ -1062,7 +1197,9 @@ mod tests {
 
     mod stitching {
         use super::*;
-        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use crate::test_utils::{
+            encode_http_response, encode_upgrade_http_response, MockReplica, TestCertifier,
+        };
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
@@ -1077,11 +1214,13 @@ mod tests {
 
         /// Requests an asset of 6 bytes from a replica that answers with 206 responses of 3 bytes.
         /// The first chunk claims `content_range` and is certified with `certification`, the
-        /// second chunk certifies its Content-Range header.
+        /// second chunk certifies its Content-Range header. If `upgrade` is set, the replica
+        /// returns the first chunk in reply to an update call.
         async fn request_asset(
             content_range: &str,
             certification: Certification,
             skip_verification: bool,
+            upgrade: bool,
         ) -> HttpGatewayResponse {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let certifier = TestCertifier::new(canister_id);
@@ -1120,14 +1259,20 @@ mod tests {
                 &mut second_chunk,
                 DefaultResponseCertification::certified_response_headers(vec!["content-range"]),
             );
-            let (first_chunk, second_chunk) = (
+            let (upgrade_chunk, first_chunk, second_chunk) = (
+                encode_upgrade_http_response(&first_chunk),
                 encode_http_response(&first_chunk),
                 encode_http_response(&second_chunk),
             );
-            let replica = MockReplica::new(move |query| {
-                let is_second_chunk_query = query.windows(8).any(|w| w == b"bytes=3-");
+            let replica = MockReplica::new(move |request| {
+                let is_second_chunk_query = request.windows(8).any(|w| w == b"bytes=3-");
+                let is_update_call = request
+                    .windows(b"http_request_update".len())
+                    .any(|w| w == b"http_request_update");
                 if is_second_chunk_query {
                     second_chunk.clone()
+                } else if upgrade && !is_update_call {
+                    upgrade_chunk.clone()
                 } else {
                     first_chunk.clone()
                 }
@@ -1148,6 +1293,7 @@ mod tests {
                 Certification::V2(DefaultResponseCertification::certified_response_headers(
                     vec!["content-range"],
                 )),
+                false,
                 false,
             )
             .await;
@@ -1182,7 +1328,7 @@ mod tests {
                 )),
             ];
             for certification in certifications {
-                let response = request_asset("bytes 0-2/3", certification, false).await;
+                let response = request_asset("bytes 0-2/3", certification, false, false).await;
 
                 assert_eq!(
                     response.canister_response.status(),
@@ -1195,6 +1341,28 @@ mod tests {
             }
         }
 
+        /// Asserts that the response is the stitched asset, with a single Content-Length header
+        /// for the whole asset and no Content-Range header.
+        async fn assert_stitched_asset(response: HttpGatewayResponse, expected_body: &[u8]) {
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            assert!(response.metadata.internal_error.is_none());
+            let headers = response.canister_response.headers();
+            let content_lengths = headers
+                .get_all(http_header::CONTENT_LENGTH)
+                .iter()
+                .collect::<Vec<_>>();
+            assert_eq!(content_lengths, [&expected_body.len().to_string()]);
+            assert!(headers.get(http_header::CONTENT_RANGE).is_none());
+            let body = response
+                .canister_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, expected_body);
+        }
+
         #[tokio::test]
         async fn should_replace_length_headers_of_first_chunk_without_verification() {
             // (Content-Range of the first chunk, stitched body)
@@ -1203,25 +1371,20 @@ mod tests {
                 ("bytes 0-2/3", &[1, 2, 3]),
             ];
             for (content_range, expected_body) in inputs {
-                let response = request_asset(content_range, Certification::None, true).await;
+                let response = request_asset(content_range, Certification::None, true, false).await;
 
-                assert_eq!(response.canister_response.status(), StatusCode::OK);
-                let headers = response.canister_response.headers();
-                let content_lengths = headers
-                    .get_all(http_header::CONTENT_LENGTH)
-                    .iter()
-                    .collect::<Vec<_>>();
-                assert_eq!(content_lengths, [&expected_body.len().to_string()]);
-                assert!(headers.get(http_header::CONTENT_RANGE).is_none());
-                let body = response
-                    .canister_response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes();
-                assert_eq!(body, expected_body);
+                assert_stitched_asset(response, expected_body).await;
             }
+        }
+
+        #[tokio::test]
+        async fn should_stitch_first_chunk_from_update_call_with_certified_continuation() {
+            // Verification is enabled: the first chunk is certified by the update call, and the
+            // continuation must certify its Content-Range header.
+            let response = request_asset("bytes 0-2/6", Certification::None, false, true).await;
+
+            assert!(response.metadata.upgraded_to_update_call);
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
         }
     }
 }
