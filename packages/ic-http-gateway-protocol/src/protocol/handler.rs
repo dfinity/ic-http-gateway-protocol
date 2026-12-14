@@ -257,12 +257,27 @@ pub async fn process_request(
             skip_verification,
         );
 
+        // The size limit that a streamed body exceeds, if it is too long to be verified. Then only
+        // its initial part was verified above.
+        let max_size_exceeded = match &response_body {
+            Either::Left(_) => max_verified_streamed_body_size,
+            Either::Right(_) => None,
+        };
+
         match validation_result {
             Err(e) => {
+                let message = match max_size_exceeded {
+                    Some(max_size) => format!(
+                        "Response verification failed: the streamed response body is longer than \
+                        {max_size} bytes, the limit for verified streamed bodies, so only its \
+                        initial part could be verified: {e}"
+                    ),
+                    None => format!("Response verification failed: {}", e),
+                };
                 return HttpGatewayResponse {
                     canister_response: create_err_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("Response verification failed: {}", e),
+                        &message,
                     ),
                     metadata: HttpGatewayResponseMetadata {
                         upgraded_to_update_call: is_update_call,
@@ -277,10 +292,11 @@ pub async fn process_request(
                 let is_verification_skipped = validation_info
                     .as_ref()
                     .is_none_or(|info| info.verification_version >= 2 && info.response.is_none());
-                if matches!(response_body, Either::Left(_)) && !is_verification_skipped {
-                    let e = AgentError::InvalidHttpResponse(
-                        "Streamed response body is too long to be verified".to_string(),
-                    );
+                if let Some(max_size) = max_size_exceeded.filter(|_| !is_verification_skipped) {
+                    let e = AgentError::InvalidHttpResponse(format!(
+                        "Streamed response body is too long to be verified: it is longer than \
+                        {max_size} bytes, the limit for verified streamed bodies"
+                    ));
                     return HttpGatewayResponse {
                         canister_response: create_err_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -813,6 +829,7 @@ mod tests {
             assert_matches::assert_matches!(
                 &response.metadata.internal_error,
                 Some(e) if e.to_string().contains("too long to be verified")
+                    && e.to_string().contains("the limit for verified streamed bodies")
             );
         }
 
@@ -960,6 +977,30 @@ mod tests {
 
                 assert_rejected_as_too_long(&response);
                 assert_eq!(callback_calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_mention_size_limit_if_initial_part_of_long_body_fails_verification() {
+            let body = streamed_body(2);
+            let max_size = body.len() - 1;
+
+            for version in [1, 2] {
+                // the whole body is certified, so its initial part does not match the certificate
+                let (response, _) =
+                    request_certified_streamed_response(2, &body, Some(max_size), certify(version))
+                        .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::ResponseVerificationError(_))
+                );
+                let message = String::from_utf8(collect_body(response).await).unwrap();
+                assert!(
+                    message.contains(&format!("longer than {max_size} bytes")),
+                    "{message}"
+                );
             }
         }
 
