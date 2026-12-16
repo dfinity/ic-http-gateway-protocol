@@ -43,20 +43,25 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// Sets the largest body, in bytes, of a response with a callback streaming strategy that is
     /// collected so it can be verified.
     ///
-    /// If set, a streamed body that ends within the limit is verified like any other body, and a
-    /// longer one is rejected unless verification is skipped, either with
-    /// [`Self::unsafe_set_skip_verification`] or certifiably by the canister. Up to this many
-    /// bytes, plus one streamed chunk, are collected in memory for each such response, and
+    /// If set, a streamed body that ends within the limit, and within 1000 callbacks, is verified
+    /// like any other body: if verification fails, an error response is returned. A longer body
+    /// is streamed without verification, starting with the part collected so far. Up to this
+    /// many bytes, plus one streamed chunk, are collected in memory for each such response, and
     /// verifying the collected body takes a copy of it.
     ///
-    /// A streamed body of a response to an update call cannot be verified, so if a limit is set,
-    /// it is rejected whatever its size, unless verification is skipped with
-    /// [`Self::unsafe_set_skip_verification`]. A canister cannot skip verification certifiably
-    /// for such a response. Note that it is only rejected once the update call has been executed,
-    /// so the call's changes to the canister's state are kept.
-    ///
-    /// If not set (the default), streamed bodies are not collected and are served without
+    /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
+    ///
+    /// The streamed body of a response to an update call is never collected, whatever the limit,
+    /// since its streaming callbacks are uncertified query calls: it is streamed without
+    /// verification. Only the reply of the update call itself is certified.
+    ///
+    /// A response whose body is streamed without verification has a streamed body
+    /// ([`Either::Left`](http_body_util::Either::Left)), and its status code and headers are
+    /// returned as the canister sent them, none of them verified.
+    /// [`response_verification_version`](crate::HttpGatewayResponseMetadata::response_verification_version)
+    /// is `None`, unless the canister certifiably skips verification for it. A gateway that must
+    /// only serve verified responses has to reject the other ones itself.
     pub fn set_max_verified_streamed_body_size(
         &mut self,
         max_verified_streamed_body_size: Option<usize>,

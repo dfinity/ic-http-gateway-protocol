@@ -24,11 +24,17 @@ pub struct HttpGatewayResponse {
 #[derive(Debug, Clone)]
 pub struct HttpGatewayResponseMetadata {
     /// Whether the original query call was upgraded to an update call.
+    /// The reply of the update call is certified, but a body that it streams with callbacks
+    /// is not verified (see
+    /// [`set_max_verified_streamed_body_size`](crate::HttpGatewayRequestBuilder::set_max_verified_streamed_body_size)).
     pub upgraded_to_update_call: bool,
 
     /// The version of response verification that was used to verify the response.
-    /// If the protocol fails before getting to the verification step, or the
-    /// original query call is upgraded to an update call, this field will be `None`.
+    /// If the protocol fails before getting to the verification step, the
+    /// original query call is upgraded to an update call, or the body is streamed without
+    /// verification (see
+    /// [`set_max_verified_streamed_body_size`](crate::HttpGatewayRequestBuilder::set_max_verified_streamed_body_size)),
+    /// this field will be `None`.
     pub response_verification_version: Option<u16>,
 
     /// The internal error that resulted in the HTTP response being an error response.

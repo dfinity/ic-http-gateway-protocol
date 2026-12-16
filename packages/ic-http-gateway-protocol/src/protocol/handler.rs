@@ -4,7 +4,6 @@ use crate::{
     get_body_and_streaming_body, AgentResponseAny, CanisterRequest, CanisterResponse,
     HttpGatewayError, HttpGatewayResponse, HttpGatewayResponseBody, HttpGatewayResponseMetadata,
     HttpGatewayResult, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
-    MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -183,34 +182,10 @@ pub async fn process_request(
     };
 
     // Only the update call reply itself is certified. Streaming callbacks are fetched with
-    // uncertified query calls, so they can never be verified. Like other streamed bodies that
-    // cannot be verified, they are rejected if a size limit for verified streamed bodies is set,
-    // unless verification is explicitly skipped.
-    if is_update_call
-        && !skip_verification
-        && max_verified_streamed_body_size.is_some()
-        && matches!(
-            agent_response.streaming_strategy,
-            Some(StreamingStrategy::Callback(_))
-        )
-    {
-        let e = AgentError::InvalidHttpResponse(
-            "Streamed body of a response to an update call cannot be verified: its streaming \
-            callbacks are uncertified query calls"
-                .to_string(),
-        );
-        return HttpGatewayResponse {
-            canister_response: create_err_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Response verification failed: {}", e),
-            ),
-            metadata: HttpGatewayResponseMetadata {
-                upgraded_to_update_call: true,
-                response_verification_version: None,
-                internal_error: Some(e.into()),
-            },
-        };
-    }
+    // uncertified query calls, so they can never be verified. The body of such a response is
+    // therefore never collected, but streamed like any other streamed body that is not verified.
+    let max_verified_streamed_body_size =
+        max_verified_streamed_body_size.filter(|_| !is_update_call);
 
     // The streaming callback is taken from the response, which is not certified at this point,
     // so only allow callbacks to the canister that is being served.
@@ -256,23 +231,19 @@ pub async fn process_request(
         }
     };
 
-    // Without a size limit for verified streamed bodies, streamed bodies are not collected and
-    // are served without verification.
-    let is_unverified_stream_allowed =
-        max_verified_streamed_body_size.is_none() && matches!(response_body, Either::Left(_));
-
     // There is no need to verify the response if the request was upgraded to an update call,
-    // because the update call reply is certified. Streaming callbacks were only made for it
-    // (see above) if verification is skipped or no size limit for verified streamed bodies is set.
-    let validation_info = if !is_update_call && !is_unverified_stream_allowed {
+    // because the update call reply is certified. Its streamed body, if any, is not verified
+    // (see above).
+    let validation_info = if !is_update_call {
         // Streamed bodies are only verified if they fit within the configured size limit.
         // Verifying longer streams would require to join all the chunks and this could
         // cause memory issues and possibly create DOS attack vectors.
         let body = match &response_body {
             // this unwrap should never panic because `Either::Right` will always have a full body
             Either::Right(body) => body.clone().collect().await.unwrap().to_bytes().to_vec(),
-            // The body is too long to be verified. Only skipping verification does not depend on
-            // the body, so the initial body is used and the result is checked below.
+            // The body is streamed: no size limit for verified streamed bodies is set, or the body
+            // is too long to be verified. Only skipping verification does not depend on the body,
+            // so the initial body is used and the result is checked below.
             Either::Left(_) => agent_response.body.clone(),
         };
 
@@ -312,28 +283,13 @@ pub async fn process_request(
             skip_verification,
         );
 
-        // The size limit for verified streamed bodies, if the streamed body could not be collected
-        // within it and the limit on callbacks. Then only its initial part was verified above.
-        let max_size_exceeded = match &response_body {
-            Either::Left(_) => max_verified_streamed_body_size,
-            Either::Right(_) => None,
-        };
-
-        match validation_result {
-            Err(e) => {
-                let message = match max_size_exceeded {
-                    Some(max_size) => format!(
-                        "Response verification failed: the streamed response body could not be \
-                        collected within {max_size} bytes and \
-                        {MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT} callbacks, the limits for \
-                        verified streamed bodies, so only its initial part could be verified: {e}"
-                    ),
-                    None => format!("Response verification failed: {}", e),
-                };
+        match (&response_body, validation_result) {
+            (Either::Right(_), Ok(validation_info)) => validation_info,
+            (Either::Right(_), Err(e)) => {
                 return HttpGatewayResponse {
                     canister_response: create_err_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &message,
+                        &format!("Response verification failed: {}", e),
                     ),
                     metadata: HttpGatewayResponseMetadata {
                         upgraded_to_update_call: is_update_call,
@@ -342,33 +298,13 @@ pub async fn process_request(
                     },
                 };
             }
-            Ok(validation_info) => {
-                // A streamed body that is too long to be verified can only be served if
-                // verification was skipped, either by the gateway or certifiably by the canister.
-                let is_verification_skipped = validation_info
-                    .as_ref()
-                    .is_none_or(|info| info.verification_version >= 2 && info.response.is_none());
-                if let Some(max_size) = max_size_exceeded.filter(|_| !is_verification_skipped) {
-                    let e = AgentError::InvalidHttpResponse(format!(
-                        "Streamed response body is too long to be verified: it could not be \
-                        collected within {max_size} bytes and \
-                        {MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT} callbacks, the limits for \
-                        verified streamed bodies"
-                    ));
-                    return HttpGatewayResponse {
-                        canister_response: create_err_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("Response verification failed: {}", e),
-                        ),
-                        metadata: HttpGatewayResponseMetadata {
-                            upgraded_to_update_call: is_update_call,
-                            response_verification_version: None,
-                            internal_error: Some(e.into()),
-                        },
-                    };
-                }
-                validation_info
-            }
+            // Only the initial part of a streamed body was checked above, so it is served without
+            // verification, whatever the result, unless the canister certifiably skips
+            // verification, which holds whatever the body.
+            (Either::Left(_), validation_result) => validation_result
+                .ok()
+                .flatten()
+                .filter(|info| info.verification_version >= 2 && info.response.is_none()),
         }
     } else {
         None
@@ -407,7 +343,8 @@ pub async fn process_request(
     match &validation_info {
         // if there is no validation info, that means we've skipped verification,
         // this should only happen for raw domains, if the request was upgraded to an update call,
-        // or for streamed bodies if no size limit for verified streamed bodies is set.
+        // or for streamed bodies that are not verified: no size limit for verified streamed
+        // bodies is set, or they are too long to be verified.
         None => {
             for HeaderField(name, value) in &agent_response.headers {
                 if !is_first_chunk_length_header(name) {
@@ -944,13 +881,13 @@ mod tests {
             assert_eq!(response.metadata.response_verification_version, None);
         }
 
-        fn assert_rejected_as_too_long(response: &HttpGatewayResponse) {
-            assert_rejected(response);
-            assert_matches::assert_matches!(
-                &response.metadata.internal_error,
-                Some(e) if e.to_string().contains("too long to be verified")
-                    && e.to_string().contains("the limits for verified streamed bodies")
-            );
+        /// Asserts that `response` has a streamed body that is not verified, with the canister's
+        /// `status`.
+        fn assert_streamed_unverified(response: &HttpGatewayResponse, status: StatusCode) {
+            assert_eq!(response.canister_response.status(), status);
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, None);
+            assert!(matches!(response.canister_response.body(), Either::Left(_)));
         }
 
         #[tokio::test]
@@ -959,24 +896,29 @@ mod tests {
 
             let (response, replica) = request_streamed_response(canister_id, 5, false, None).await;
 
-            assert_eq!(response.canister_response.status(), StatusCode::FOUND);
-            assert!(response.metadata.internal_error.is_none());
-            assert_eq!(response.metadata.response_verification_version, None);
+            assert_streamed_unverified(&response, StatusCode::FOUND);
             // nothing is collected before the body is streamed
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
             assert_eq!(collect_body(response).await, streamed_body(5));
         }
 
         #[tokio::test]
-        async fn should_reject_streamed_body_too_long_to_be_verified() {
+        async fn should_stream_unverified_body_too_long_to_be_verified() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let max_size = INITIAL_BODY.len() + 3 * CHUNK.len();
 
             let (response, replica) =
-                request_streamed_response(canister_id, usize::MAX, false, Some(max_size)).await;
+                request_streamed_response(canister_id, 5, false, Some(max_size)).await;
 
-            assert_rejected(&response);
+            // with the canister's uncertified status code and headers
+            assert_streamed_unverified(&response, StatusCode::FOUND);
+            assert_eq!(
+                response.canister_response.headers()[http_header::LOCATION],
+                "https://evil.com"
+            );
+            // collected until it exceeds the limit, then the rest is streamed
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 4);
+            assert_eq!(collect_body(response).await, streamed_body(5));
         }
 
         #[tokio::test]
@@ -1027,34 +969,19 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn should_reject_streamed_update_response_with_size_limit() {
-            for max_size in [INITIAL_BODY.len(), usize::MAX] {
-                let (response, replica) =
-                    request_upgraded_response(true, false, Some(max_size)).await;
+        async fn should_stream_unverified_update_response() {
+            for skip_verification in [false, true] {
+                for max_size in [None, Some(INITIAL_BODY.len()), Some(usize::MAX)] {
+                    let (response, replica) =
+                        request_upgraded_response(true, skip_verification, max_size).await;
 
-                assert_rejected(&response);
-                assert!(response.metadata.upgraded_to_update_call);
-                assert_matches::assert_matches!(
-                    &response.metadata.internal_error,
-                    Some(e) if e.to_string().contains("response to an update call cannot be verified")
-                );
-                assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
-                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
-            }
-        }
-
-        #[tokio::test]
-        async fn should_stream_unverified_update_response_without_size_limit_or_verification() {
-            for (skip_verification, max_size) in [(false, None), (true, None), (true, Some(0))] {
-                let (response, replica) =
-                    request_upgraded_response(true, skip_verification, max_size).await;
-
-                assert_eq!(response.canister_response.status(), StatusCode::OK);
-                assert!(response.metadata.upgraded_to_update_call);
-                assert!(response.metadata.internal_error.is_none());
-                assert_eq!(response.metadata.response_verification_version, None);
-                assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
-                assert_eq!(collect_body(response).await, streamed_body(2));
+                    assert_streamed_unverified(&response, StatusCode::OK);
+                    assert!(response.metadata.upgraded_to_update_call);
+                    assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
+                    // nothing is collected before the body is streamed, whatever the limit
+                    assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(collect_body(response).await, streamed_body(2));
+                }
             }
         }
 
@@ -1067,6 +994,10 @@ mod tests {
             assert!(response.metadata.internal_error.is_none());
             assert_eq!(replica.update_calls.load(Ordering::SeqCst), 1);
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                response.canister_response.body(),
+                Either::Right(_)
+            ));
             assert_eq!(collect_body(response).await, INITIAL_BODY);
         }
 
@@ -1088,13 +1019,20 @@ mod tests {
             // the body is collected with 10 callbacks, then the rest is streamed
             let collected_size = INITIAL_BODY.len() + 9 * CHUNK.len();
 
-            for max_size in [collected_size, usize::MAX] {
-                let (response, replica) =
-                    request_streamed_response(canister_id, usize::MAX, true, Some(max_size)).await;
-                let body = collect_body(response).await;
+            for skip_verification in [false, true] {
+                for max_size in [collected_size, usize::MAX] {
+                    let (response, replica) = request_streamed_response(
+                        canister_id,
+                        usize::MAX,
+                        skip_verification,
+                        Some(max_size),
+                    )
+                    .await;
+                    let body = collect_body(response).await;
 
-                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
-                assert_eq!(body, streamed_body(999));
+                    assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+                    assert_eq!(body, streamed_body(999));
+                }
             }
         }
 
@@ -1189,47 +1127,30 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn should_reject_certified_streamed_body_too_long_to_be_verified() {
-            for version in [1, 2] {
-                let (response, callback_calls) = request_certified_streamed_response(
-                    2,
-                    INITIAL_BODY,
-                    Some(INITIAL_BODY.len()),
-                    certify(version),
-                )
-                .await;
-
-                assert_rejected_as_too_long(&response);
-                assert_eq!(callback_calls, 1);
-            }
-        }
-
-        #[tokio::test]
-        async fn should_mention_size_limit_if_initial_part_of_long_body_fails_verification() {
+        async fn should_stream_unverified_certified_body_too_long_to_be_verified() {
             let body = streamed_body(2);
-            let max_size = body.len() - 1;
 
             for version in [1, 2] {
-                // the whole body is certified, so its initial part does not match the certificate
-                let (response, _) =
-                    request_certified_streamed_response(2, &body, Some(max_size), certify(version))
-                        .await;
+                // Whether the whole body is certified, so its initial part fails verification, or
+                // only its initial part is, a body that is longer than the limit is not verified
+                for certified_body in [body.as_slice(), INITIAL_BODY] {
+                    let (response, callback_calls) = request_certified_streamed_response(
+                        2,
+                        certified_body,
+                        Some(INITIAL_BODY.len()),
+                        certify(version),
+                    )
+                    .await;
 
-                assert_rejected(&response);
-                assert_matches::assert_matches!(
-                    &response.metadata.internal_error,
-                    Some(HttpGatewayError::ResponseVerificationError(_))
-                );
-                let message = String::from_utf8(collect_body(response).await).unwrap();
-                assert!(
-                    message.contains(&format!("within {max_size} bytes and 1000 callbacks")),
-                    "{message}"
-                );
+                    assert_streamed_unverified(&response, StatusCode::OK);
+                    assert_eq!(callback_calls, 1);
+                    assert_eq!(collect_body(response).await, body);
+                }
             }
         }
 
         #[tokio::test]
-        async fn should_mention_callback_limit_if_streamed_body_needs_too_many_callbacks() {
+        async fn should_stream_unverified_body_that_needs_too_many_callbacks_to_be_verified() {
             // the body stays within the size limit, but does not end within 1000 callbacks
             let (response, callback_calls) = request_certified_streamed_response(
                 usize::MAX,
@@ -1239,30 +1160,31 @@ mod tests {
             )
             .await;
 
-            assert_rejected_as_too_long(&response);
-            assert_matches::assert_matches!(
-                &response.metadata.internal_error,
-                Some(e) if e.to_string().contains("1000 callbacks")
-            );
+            assert_streamed_unverified(&response, StatusCode::OK);
             assert_eq!(callback_calls, 1000);
+            // no callbacks are left to stream the rest of the body
+            assert_eq!(collect_body(response).await, streamed_body(999));
         }
 
         #[tokio::test]
-        async fn should_stream_unverified_body_if_certification_is_skipped() {
-            let (response, _) = request_certified_streamed_response(
-                5,
-                INITIAL_BODY,
-                Some(INITIAL_BODY.len()),
-                |certifier, request, response| {
-                    certifier.certify_v2(request, response, &DefaultCelExpression::Skip)
-                },
-            )
-            .await;
+        async fn should_stream_body_if_certification_is_skipped() {
+            for max_size in [None, Some(INITIAL_BODY.len())] {
+                let (response, _) = request_certified_streamed_response(
+                    5,
+                    INITIAL_BODY,
+                    max_size,
+                    |certifier, request, response| {
+                        certifier.certify_v2(request, response, &DefaultCelExpression::Skip)
+                    },
+                )
+                .await;
 
-            assert_eq!(response.canister_response.status(), StatusCode::OK);
-            assert!(response.metadata.internal_error.is_none());
-            assert_eq!(response.metadata.response_verification_version, Some(2));
-            assert_eq!(collect_body(response).await, streamed_body(5));
+                assert_eq!(response.canister_response.status(), StatusCode::OK);
+                assert!(response.metadata.internal_error.is_none());
+                assert_eq!(response.metadata.response_verification_version, Some(2));
+                assert!(matches!(response.canister_response.body(), Either::Left(_)));
+                assert_eq!(collect_body(response).await, streamed_body(5));
+            }
         }
     }
 
