@@ -115,6 +115,8 @@ fn test_custom_assets_index_html() {
         HttpGatewayResponseMetadata {
             upgraded_to_update_call: false,
             response_verification_version: Some(2),
+            streamed_with_unverified_callbacks: false,
+            streaming_callbacks: Default::default(),
             internal_error: None,
         },
     );
@@ -131,6 +133,14 @@ fn assert_response_metadata(
     assert_eq!(
         response_metadata.response_verification_version,
         expected_response_metadata.response_verification_version
+    );
+    assert_eq!(
+        response_metadata.streamed_with_unverified_callbacks,
+        expected_response_metadata.streamed_with_unverified_callbacks
+    );
+    assert_eq!(
+        response_metadata.streaming_callbacks.get(),
+        expected_response_metadata.streaming_callbacks.get()
     );
 }
 

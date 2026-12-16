@@ -1,5 +1,7 @@
 use crate::protocol::validate;
-use crate::{HttpGatewayResponseBody, ResponseBodyStream, ResponseBodyStreamItem};
+use crate::{
+    HttpGatewayResponseBody, ResponseBodyStream, ResponseBodyStreamItem, StreamingCallbackCount,
+};
 use bytes::Bytes;
 use candid::Principal;
 use futures::{future, stream, Stream, StreamExt, TryStreamExt};
@@ -18,7 +20,7 @@ use ic_utils::{
 };
 
 // Limit the total number of calls made to stream the body of one response to 1000 for now.
-pub(crate) static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
+static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 
 // Limit the number of Stream Callbacks buffered
 static STREAM_CALLBACK_BUFFER: usize = 2;
@@ -31,11 +33,17 @@ pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny
 /// that many bytes. A body that ends within the limit is returned as a full body
 /// (`Either::Right`), so it can be verified. Otherwise, or if no limit is set, the body is
 /// returned as a stream (`Either::Left`) that starts with the bytes collected so far and
-/// cannot be verified.
+/// cannot be verified. An error is returned if the body does not end within the limit on
+/// callbacks while it is collected, since no callbacks would be left to stream the rest of it.
+/// If the streamed body does not end within the callbacks left, the stream fails rather than
+/// ending as if the body were complete.
+///
+/// Every callback made, to collect the body or to stream it, is counted in `callbacks`.
 pub async fn get_body_and_streaming_body(
     agent: &Agent,
     response: &AgentResponseAny,
     max_verified_body_size: Option<usize>,
+    callbacks: &StreamingCallbackCount,
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     // if we already have the full body, we can return it early
     let Some(StreamingStrategy::Callback(callback_strategy)) = response.streaming_strategy.clone()
@@ -55,8 +63,9 @@ pub async fn get_body_and_streaming_body(
             agent.clone(),
             callback_strategy.callback.clone(),
             token.clone(),
-        )
-        .take(MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT));
+            MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
+            callbacks.clone(),
+        ));
 
         while body.len() <= max_body_size {
             let Some((mut chunk, next_token)) = chunks.try_next().await? else {
@@ -72,6 +81,12 @@ pub async fn get_body_and_streaming_body(
         if token.is_none() && body.len() <= max_body_size {
             return Ok(HttpGatewayResponseBody::Right(Full::from(body)));
         }
+
+        // The last callback brought the body over the size limit, but did not end it: the stream
+        // would fail right after the collected part, so reject it before anything is served
+        if token.is_some() && callback_count == MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT {
+            return Err(callback_limit_exceeded());
+        }
     }
 
     // fallback to uncertified streaming using what we've streamed so far as the initial body
@@ -81,6 +96,7 @@ pub async fn get_body_and_streaming_body(
         token,
         body,
         MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - callback_count,
+        callbacks.clone(),
     );
 
     Ok(HttpGatewayResponseBody::Left(body_stream))
@@ -92,9 +108,9 @@ fn create_body_stream(
     token: Option<Token>,
     initial_body: Vec<u8>,
     max_callback_count: usize,
+    callbacks: StreamingCallbackCount,
 ) -> ResponseBodyStream {
-    let chunks_stream = create_stream(agent, callback, token)
-        .take(max_callback_count)
+    let chunks_stream = create_stream(agent, callback, token, max_callback_count, callbacks)
         .map_ok(|(body, _)| body);
 
     let body_stream = stream::once(async move { Ok(initial_body) })
@@ -122,27 +138,47 @@ where
         .map_ok(|body| Frame::data(Bytes::from(body)))
 }
 
+/// The error for a streamed body that does not end within the limit on callbacks for one
+/// response.
+fn callback_limit_exceeded() -> AgentError {
+    AgentError::InvalidHttpResponse(format!(
+        "Streamed response body does not end within \
+        {MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT} callbacks, the limit for one response"
+    ))
+}
+
+/// Streams the chunks that the callbacks return, starting with `token`, with at most
+/// `max_callback_count` callbacks, and counts every callback made in `callbacks`.
+/// Fails if the body does not end within these callbacks, rather than ending as if it were
+/// complete.
 fn create_stream(
     agent: Agent,
     callback: HttpRequestStreamingCallbackAny,
     token: Option<Token>,
+    max_callback_count: usize,
+    callbacks: StreamingCallbackCount,
 ) -> impl Stream<Item = Result<(Vec<u8>, Option<Token>), AgentError>> {
     futures::stream::try_unfold(
-        (agent, callback, token),
-        |(agent, callback, token)| async move {
+        (agent, callback, token, max_callback_count, callbacks),
+        |(agent, callback, token, remaining_calls, callbacks)| async move {
             let Some(token) = token else {
                 return Ok(None);
             };
+            if remaining_calls == 0 {
+                return Err(callback_limit_exceeded());
+            }
 
+            callbacks.increment();
             let canister = HttpRequestCanister::create(&agent, callback.0.principal);
             match canister
                 .http_request_stream_callback(&callback.0.method, token)
                 .call()
                 .await
             {
-                Ok((StreamingCallbackHttpResponse { body, token },)) => {
-                    Ok(Some(((body, token.clone()), (agent, callback, token))))
-                }
+                Ok((StreamingCallbackHttpResponse { body, token },)) => Ok(Some((
+                    (body, token.clone()),
+                    (agent, callback, token, remaining_calls - 1, callbacks),
+                ))),
                 Err(e) => Err(e),
             }
         },
