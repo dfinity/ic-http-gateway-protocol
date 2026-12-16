@@ -54,6 +54,9 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
     ///
+    /// A streamed body that does not end within 1000 callbacks in all, those that collect it
+    /// included, fails instead of ending as if it were complete.
+    ///
     /// The streamed body of a response to an update call is never collected, whatever the limit,
     /// since its streaming callbacks are uncertified query calls: it is streamed without
     /// verification. Its status code, headers and initial body come from the reply of the update

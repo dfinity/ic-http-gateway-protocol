@@ -13,7 +13,7 @@ use ic_agent::{
     agent::{RejectCode, RejectResponse},
     Agent, AgentError,
 };
-use ic_http_certification::{HttpRequest, HttpResponse};
+use ic_http_certification::{HttpRequest, HttpResponse, CERTIFICATE_EXPRESSION_HEADER_NAME};
 use ic_response_verification::MAX_VERIFICATION_VERSION;
 use ic_utils::{
     call::{AsyncCall, SyncCall},
@@ -42,6 +42,16 @@ fn create_err_response(status_code: StatusCode, msg: &str) -> CanisterResponse {
     );
 
     response
+}
+
+/// Whether the canister may certifiably skip verification for a response, as its
+/// `IC-CertificateExpression` header claims: only verification can tell whether it does.
+/// The expression of a skip always has a `no_certification` field.
+fn may_skip_certification(headers: &[HeaderField]) -> bool {
+    headers.iter().any(|HeaderField(name, value)| {
+        name.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME)
+            && value.contains("no_certification")
+    })
 }
 
 fn convert_request(request: CanisterRequest) -> HttpGatewayResult<HttpRequest<'static>> {
@@ -249,7 +259,12 @@ pub async fn process_request(
     // There is no need to verify the response if the request was upgraded to an update call,
     // because the update call reply is certified. Its streamed body, if any, is not verified
     // (see above).
-    let validation_info = if !is_update_call {
+    // Nor is a streamed body: only a certified skip of verification would be kept for its
+    // response (see below), so verification is only attempted if the response claims one.
+    let validation_info = if !is_update_call
+        && (matches!(response_body, Either::Right(_))
+            || may_skip_certification(&agent_response.headers))
+    {
         // Streamed bodies are only verified if they fit within the configured size limit.
         // Verifying longer streams would require to join all the chunks and this could
         // cause memory issues and possibly create DOS attack vectors.
@@ -259,7 +274,7 @@ pub async fn process_request(
             // The body is streamed: no size limit for verified streamed bodies is set, or the body
             // is too long to be verified. Only a certified skip of verification is kept below,
             // which does not depend on the body, so an empty body is checked rather than copying
-            // and hashing the initial one for nothing.
+            // the initial one for nothing.
             Either::Left(_) => vec![],
         };
 
@@ -582,6 +597,42 @@ mod tests {
     use http::Request;
 
     #[test]
+    fn test_may_skip_certification() {
+        use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
+
+        let headers = |headers: &[(&str, &str)]| {
+            headers
+                .iter()
+                .map(|(name, value)| HeaderField(name.to_string().into(), value.to_string().into()))
+                .collect::<Vec<_>>()
+        };
+        let skip = DefaultCelExpression::Skip.to_string();
+        let full = DefaultCelBuilder::full_certification().build().to_string();
+        // has a `no_request_certification` field
+        let response_only = DefaultCelBuilder::response_only_certification()
+            .build()
+            .to_string();
+
+        assert!(may_skip_certification(&headers(&[(
+            "IC-CertificateExpression",
+            &skip
+        )])));
+        assert!(may_skip_certification(&headers(&[
+            ("Content-Type", "text/plain"),
+            ("ic-certificateexpression", &skip),
+        ])));
+        for expr in [&full, &response_only] {
+            assert!(
+                !may_skip_certification(&headers(&[("IC-CertificateExpression", expr)])),
+                "{expr}"
+            );
+        }
+        // only in the expression header
+        assert!(!may_skip_certification(&headers(&[("X-Note", &skip)])));
+        assert!(!may_skip_certification(&[]));
+    }
+
+    #[test]
     fn test_convert_request() {
         let request = Request::builder()
             .uri("http://example.com/foo/bar/baz?q=hello+world&t=1")
@@ -900,6 +951,20 @@ mod tests {
                 .to_vec()
         }
 
+        /// Reads the body of `response` until it ends or fails, and returns what was read, and the
+        /// error if it failed.
+        async fn read_body(response: HttpGatewayResponse) -> (Vec<u8>, Option<String>) {
+            let mut body = response.canister_response.into_body();
+            let mut data = vec![];
+            while let Some(frame) = body.frame().await {
+                match frame {
+                    Ok(frame) => data.extend_from_slice(&frame.into_data().unwrap()),
+                    Err(e) => return (data, Some(e.to_string())),
+                }
+            }
+            (data, None)
+        }
+
         fn assert_rejected(response: &HttpGatewayResponse) {
             assert_eq!(
                 response.canister_response.status(),
@@ -1075,10 +1140,15 @@ mod tests {
 
             let (response, replica) =
                 request_streamed_response(canister_id, usize::MAX, false, None).await;
-            let body = collect_body(response).await;
+            let (body, error) = read_body(response).await;
 
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+            // cut short, but it fails rather than ending as if it were complete
             assert_eq!(body, streamed_body(999));
+            assert_matches::assert_matches!(
+                error,
+                Some(e) if e.contains("does not end within 1000 callbacks")
+            );
         }
 
         #[tokio::test]
@@ -1095,10 +1165,15 @@ mod tests {
                     Some(collected_size),
                 )
                 .await;
-                let body = collect_body(response).await;
+                let (body, error) = read_body(response).await;
 
                 assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+                // cut short, but it fails rather than ending as if it were complete
                 assert_eq!(body, streamed_body(999));
+                assert_matches::assert_matches!(
+                    error,
+                    Some(e) if e.contains("does not end within 1000 callbacks")
+                );
             }
         }
 
@@ -1243,15 +1318,53 @@ mod tests {
         #[tokio::test]
         async fn should_serve_streamed_body_that_ends_with_last_callback() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let collected_size = INITIAL_BODY.len() + 9 * CHUNK.len();
 
-            // the 1000th callback ends the body
-            let (response, replica) =
-                request_streamed_response(canister_id, 999, true, Some(usize::MAX)).await;
+            // Streamed without collecting it, collected in part, or in full
+            for max_size in [None, Some(collected_size), Some(usize::MAX)] {
+                // the 1000th callback ends the body
+                let (response, replica) =
+                    request_streamed_response(canister_id, 999, true, max_size).await;
 
-            assert_eq!(response.canister_response.status(), StatusCode::FOUND);
-            assert!(response.metadata.internal_error.is_none());
-            assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
-            assert_eq!(collect_body(response).await, streamed_body(999));
+                assert_eq!(
+                    response.canister_response.status(),
+                    StatusCode::FOUND,
+                    "{max_size:?}"
+                );
+                assert!(response.metadata.internal_error.is_none(), "{max_size:?}");
+                let (body, error) = read_body(response).await;
+                assert_eq!(error, None, "{max_size:?}");
+                assert_eq!(body, streamed_body(999), "{max_size:?}");
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1000);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_body_claiming_uncertified_skip() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            for max_size in [None, Some(INITIAL_BODY.len())] {
+                // The replica claims a skip of verification, but has no certificate for it
+                let replica = Arc::new(MockReplica {
+                    callback_principal: canister_id,
+                    callbacks_with_token: 2,
+                    callback_calls: AtomicUsize::new(0),
+                    status_code: 200,
+                    headers: vec![(
+                        CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                        DefaultCelExpression::Skip.to_string(),
+                    )],
+                    streaming: true,
+                    upgrade: false,
+                    update_calls: AtomicUsize::new(0),
+                });
+                let root_key = TestCertifier::new(canister_id).root_key();
+                let response =
+                    send_request(&replica, canister_id, Some(root_key), false, max_size).await;
+
+                assert_streamed_unverified(&response, StatusCode::OK);
+                assert_eq!(collect_body(response).await, streamed_body(2));
+            }
         }
 
         #[tokio::test]
