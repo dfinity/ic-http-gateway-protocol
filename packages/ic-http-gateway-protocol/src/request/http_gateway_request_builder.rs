@@ -45,23 +45,28 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     ///
     /// If set, a streamed body that ends within the limit, and within 1000 callbacks, is verified
     /// like any other body: if verification fails, an error response is returned. A longer body
-    /// is streamed without verification, starting with the part collected so far. Up to this
-    /// many bytes, plus one streamed chunk, are collected in memory for each such response, and
-    /// verifying the collected body takes a copy of it.
+    /// is streamed without verification, starting with the part collected so far. A body that
+    /// is within the limit, but does not end within 1000 callbacks, is rejected, since no
+    /// callbacks would be left to stream the rest of it. Up to this many bytes, plus one streamed
+    /// chunk, are collected in memory for each such response, and verifying the collected body
+    /// takes a copy of it.
     ///
     /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
     ///
     /// The streamed body of a response to an update call is never collected, whatever the limit,
     /// since its streaming callbacks are uncertified query calls: it is streamed without
-    /// verification. Only the reply of the update call itself is certified.
+    /// verification. Its status code, headers and initial body come from the reply of the update
+    /// call, which is certified.
     ///
-    /// A response whose body is streamed without verification has a streamed body
-    /// ([`Either::Left`](http_body_util::Either::Left)), and its status code and headers are
-    /// returned as the canister sent them, none of them verified.
+    /// A response whose body is streamed without verification is marked with
+    /// [`streamed_with_unverified_callbacks`](crate::HttpGatewayResponseMetadata::streamed_with_unverified_callbacks).
+    /// Unless it is the reply of an update call, its status code and headers are returned as the
+    /// canister sent them, none of them verified, and
     /// [`response_verification_version`](crate::HttpGatewayResponseMetadata::response_verification_version)
-    /// is `None`, unless the canister certifiably skips verification for it. A gateway that must
-    /// only serve verified responses has to reject the other ones itself.
+    /// is `None`. A response for which the canister certifiably skips verification is not
+    /// marked. A gateway that must only serve verified responses has to reject the marked ones
+    /// itself.
     pub fn set_max_verified_streamed_body_size(
         &mut self,
         max_verified_streamed_body_size: Option<usize>,
