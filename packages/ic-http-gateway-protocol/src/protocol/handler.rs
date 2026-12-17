@@ -1,9 +1,11 @@
 use super::validate;
 use crate::{
     get_206_stream_response_body_and_total_length, get_206_trusted_headers,
-    get_body_and_streaming_body, AgentResponseAny, CanisterRequest, CanisterResponse,
-    HttpGatewayError, HttpGatewayResponse, HttpGatewayResponseBody, HttpGatewayResponseMetadata,
-    HttpGatewayResult, StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    get_body_and_streaming_body_with_callback_limit, is_content_range_trusted, AgentResponseAny,
+    CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
+    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
+    StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
+    UNCERTIFIED_CONTENT_RANGE_ERROR,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -93,6 +95,7 @@ pub async fn process_request(
     canister_id: Principal,
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
+    max_verified_streamed_body_callbacks: Option<usize>,
 ) -> HttpGatewayResponse {
     let streaming_callbacks = StreamingCallbackCount::default();
 
@@ -227,10 +230,11 @@ pub async fn process_request(
             ))
         }
         _ => {
-            get_body_and_streaming_body(
+            get_body_and_streaming_body_with_callback_limit(
                 agent,
                 &agent_response,
                 max_verified_streamed_body_size,
+                max_verified_streamed_body_callbacks,
                 &streaming_callbacks,
             )
             .await
@@ -450,37 +454,44 @@ pub async fn process_request(
     let response_body: HttpGatewayResponseBody = if status_code == 206 && !is_range_request {
         // We got only the first chunk, add a correct content-length-header,
         // and turn the response into a streaming response.
-        // Only a Content-Range header covered by the verification can be used for this.
-        let (stream_response_body, content_length) =
-            match get_206_stream_response_body_and_total_length(
-                agent,
-                http_request,
-                canister_id,
-                &get_206_trusted_headers(&agent_response.headers, validation_info.as_ref()),
-                response_body,
-                skip_verification,
-            )
-            .await
-            {
-                Ok((stream_response_body, content_length)) => {
-                    (stream_response_body, content_length)
+        // Only a Content-Range header covered by the verification can be used for this:
+        // one that is present, but not covered, gets an error of its own.
+        let stream_response_body_and_length =
+            match is_content_range_trusted(&agent_response.headers, validation_info.as_ref()) {
+                Ok(true) => {
+                    get_206_stream_response_body_and_total_length(
+                        agent,
+                        http_request,
+                        canister_id,
+                        &get_206_trusted_headers(&agent_response.headers, validation_info.as_ref()),
+                        response_body,
+                        skip_verification,
+                    )
+                    .await
                 }
-                Err(e) => {
-                    return HttpGatewayResponse {
-                        canister_response: create_err_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("Failed to create streaming response: {}", e),
-                        ),
-                        metadata: HttpGatewayResponseMetadata {
-                            upgraded_to_update_call: is_update_call,
-                            response_verification_version,
-                            streamed_with_unverified_callbacks: false,
-                            streaming_callbacks: streaming_callbacks.clone(),
-                            internal_error: Some(e.into()),
-                        },
-                    }
-                }
+                Ok(false) => Err(AgentError::InvalidHttpResponse(
+                    UNCERTIFIED_CONTENT_RANGE_ERROR.to_string(),
+                )),
+                Err(e) => Err(e),
             };
+        let (stream_response_body, content_length) = match stream_response_body_and_length {
+            Ok((stream_response_body, content_length)) => (stream_response_body, content_length),
+            Err(e) => {
+                return HttpGatewayResponse {
+                    canister_response: create_err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Failed to create streaming response: {}", e),
+                    ),
+                    metadata: HttpGatewayResponseMetadata {
+                        upgraded_to_update_call: is_update_call,
+                        response_verification_version,
+                        streamed_with_unverified_callbacks: false,
+                        streaming_callbacks: streaming_callbacks.clone(),
+                        internal_error: Some(e.into()),
+                    },
+                }
+            }
+        };
         response_builder =
             response_builder.header(http_header::CONTENT_LENGTH, content_length.to_string());
         response_builder = response_builder.status(200);
@@ -841,6 +852,23 @@ mod tests {
             skip_verification: bool,
             max_verified_streamed_body_size: Option<usize>,
         ) -> (HttpGatewayResponse, Arc<MockReplica>) {
+            request_streamed_response_with_callback_limit(
+                callback_principal,
+                callbacks_with_token,
+                skip_verification,
+                max_verified_streamed_body_size,
+                None,
+            )
+            .await
+        }
+
+        async fn request_streamed_response_with_callback_limit(
+            callback_principal: Principal,
+            callbacks_with_token: usize,
+            skip_verification: bool,
+            max_verified_streamed_body_size: Option<usize>,
+            max_verified_streamed_body_callbacks: Option<usize>,
+        ) -> (HttpGatewayResponse, Arc<MockReplica>) {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let replica = Arc::new(MockReplica {
                 callback_principal,
@@ -852,12 +880,13 @@ mod tests {
                 upgrade: false,
                 update_calls: AtomicUsize::new(0),
             });
-            let response = send_request(
+            let response = send_request_with_callback_limit(
                 &replica,
                 canister_id,
                 None,
                 skip_verification,
                 max_verified_streamed_body_size,
+                max_verified_streamed_body_callbacks,
             )
             .await;
             (response, replica)
@@ -869,6 +898,25 @@ mod tests {
             root_key: Option<Vec<u8>>,
             skip_verification: bool,
             max_verified_streamed_body_size: Option<usize>,
+        ) -> HttpGatewayResponse {
+            send_request_with_callback_limit(
+                replica,
+                canister_id,
+                root_key,
+                skip_verification,
+                max_verified_streamed_body_size,
+                None,
+            )
+            .await
+        }
+
+        async fn send_request_with_callback_limit(
+            replica: &Arc<MockReplica>,
+            canister_id: Principal,
+            root_key: Option<Vec<u8>>,
+            skip_verification: bool,
+            max_verified_streamed_body_size: Option<usize>,
+            max_verified_streamed_body_callbacks: Option<usize>,
         ) -> HttpGatewayResponse {
             let agent = Agent::builder()
                 .with_url("http://localhost")
@@ -887,6 +935,7 @@ mod tests {
                 canister_id,
                 skip_verification,
                 max_verified_streamed_body_size,
+                max_verified_streamed_body_callbacks,
             )
             .await
         }
@@ -1065,6 +1114,71 @@ mod tests {
                 Some(HttpGatewayError::ResponseVerificationError(_))
             );
             assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 3);
+        }
+
+        #[tokio::test]
+        async fn should_verify_streamed_body_within_callback_limit() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            // the body ends with the 3rd callback, the last one allowed, and the replica does not
+            // certify its response
+            let (response, replica) = request_streamed_response_with_callback_limit(
+                canister_id,
+                2,
+                false,
+                Some(usize::MAX),
+                Some(3),
+            )
+            .await;
+
+            assert_rejected(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(HttpGatewayError::ResponseVerificationError(_))
+            );
+            assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 3);
+        }
+
+        #[tokio::test]
+        async fn should_stream_unverified_body_that_does_not_end_within_callback_limit() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            // (size limit, callback limit, callbacks made when the response is returned)
+            let cases = [
+                // within the size limit, but the body ends with the 6th callback: collected until
+                // the callback limit, then the rest is streamed
+                (Some(usize::MAX), 0, 0),
+                (Some(usize::MAX), 2, 2),
+                // over the size limit first, with the first callback
+                (Some(INITIAL_BODY.len()), 4, 1),
+                // nothing is collected without a size limit
+                (None, 2, 0),
+            ];
+            for (max_size, max_callbacks, collected) in cases {
+                let (response, replica) = request_streamed_response_with_callback_limit(
+                    canister_id,
+                    5,
+                    false,
+                    max_size,
+                    Some(max_callbacks),
+                )
+                .await;
+                let case = format!("{max_size:?}, {max_callbacks}");
+
+                assert_streamed_unverified(&response, StatusCode::FOUND);
+                assert_eq!(
+                    replica.callback_calls.load(Ordering::SeqCst),
+                    collected,
+                    "{case}"
+                );
+                assert_eq!(
+                    response.metadata.streaming_callbacks.get(),
+                    collected,
+                    "{case}"
+                );
+                assert_eq!(collect_body(response).await, streamed_body(5), "{case}");
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 6, "{case}");
+            }
         }
 
         /// Requests a response that is upgraded to an update call, whose certified reply streams
@@ -1408,9 +1522,10 @@ mod tests {
         }
 
         /// Requests an asset of 6 bytes from a replica that answers with 206 responses of 3 bytes.
-        /// The first chunk claims `content_range` and is certified with `certification`, the
-        /// second chunk certifies its Content-Range header. If `upgrade` is set, the replica
-        /// returns the first chunk in reply to an update call.
+        /// The first chunk claims `content_range`, or has no Content-Range header if it is empty,
+        /// and is certified with `certification`, the second chunk certifies its Content-Range
+        /// header. If `upgrade` is set, the replica returns the first chunk in reply to an update
+        /// call.
         async fn request_asset(
             content_range: &str,
             certification: Certification,
@@ -1421,12 +1536,13 @@ mod tests {
             let certifier = TestCertifier::new(canister_id);
             let request = HttpRequest::get("/some_file").build();
             let chunk = |content_range: &str, body: Vec<u8>| {
+                let mut headers = vec![("Content-Length".to_string(), body.len().to_string())];
+                if !content_range.is_empty() {
+                    headers.push(("Content-Range".to_string(), content_range.to_string()));
+                }
                 HttpResponse::builder()
                     .with_status_code(StatusCode::PARTIAL_CONTENT)
-                    .with_headers(vec![
-                        ("Content-Range".to_string(), content_range.to_string()),
-                        ("Content-Length".to_string(), body.len().to_string()),
-                    ])
+                    .with_headers(headers)
                     .with_body(body)
                     .build()
             };
@@ -1478,7 +1594,7 @@ mod tests {
                 .uri("/some_file")
                 .body(Bytes::new())
                 .unwrap();
-            process_request(&agent, request, canister_id, skip_verification, None).await
+            process_request(&agent, request, canister_id, skip_verification, None, None).await
         }
 
         #[tokio::test]
@@ -1531,7 +1647,44 @@ mod tests {
                 );
                 assert_matches::assert_matches!(
                     &response.metadata.internal_error,
-                    Some(e) if e.to_string().contains("not covered by response verification")
+                    Some(HttpGatewayError::AgentError(e))
+                        if matches!(
+                            e.as_ref(),
+                            AgentError::InvalidHttpResponse(msg)
+                                if msg == UNCERTIFIED_CONTENT_RANGE_ERROR
+                        )
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunks_without_content_range_header() {
+            // Whether verification is skipped, or the response certifies all of its headers, a
+            // missing Content-Range header is not one that is not covered by verification
+            let certifications = [
+                (Certification::None, true),
+                (
+                    Certification::V2(DefaultResponseCertification::response_header_exclusions(
+                        vec![],
+                    )),
+                    false,
+                ),
+            ];
+            for (certification, skip_verification) in certifications {
+                let response = request_asset("", certification, skip_verification, false).await;
+
+                assert_eq!(
+                    response.canister_response.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR
+                );
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::AgentError(e))
+                        if matches!(
+                            e.as_ref(),
+                            AgentError::InvalidHttpResponse(msg)
+                                if msg == "missing Content-Range header in 206 response"
+                        )
                 );
             }
         }

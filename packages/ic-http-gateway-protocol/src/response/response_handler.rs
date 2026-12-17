@@ -27,6 +27,13 @@ static STREAM_CALLBACK_BUFFER: usize = 2;
 
 pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny>;
 
+/// The message of the [`AgentError::InvalidHttpResponse`] error for a 206 response to a request
+/// without a `Range` header whose `Content-Range` header is not covered by its verification, e.g.
+/// one verified with response verification v1, which certifies only the body. The rest of the
+/// asset is not fetched for such a response, since its range cannot be trusted.
+pub const UNCERTIFIED_CONTENT_RANGE_ERROR: &str =
+    "Content-Range header of 206 response is not covered by response verification";
+
 /// Returns the body of `response`, following its callback streaming strategy if it has one.
 ///
 /// If `max_verified_body_size` is set, a streamed body is collected until it ends or exceeds
@@ -43,6 +50,26 @@ pub async fn get_body_and_streaming_body(
     agent: &Agent,
     response: &AgentResponseAny,
     max_verified_body_size: Option<usize>,
+    callbacks: &StreamingCallbackCount,
+) -> Result<HttpGatewayResponseBody, AgentError> {
+    get_body_and_streaming_body_with_callback_limit(
+        agent,
+        response,
+        max_verified_body_size,
+        None,
+        callbacks,
+    )
+    .await
+}
+
+/// Same as [`get_body_and_streaming_body`], but if `max_verified_callbacks` is set, a streamed
+/// body is collected with at most that many callbacks: one that does not end within them is
+/// returned as a stream that cannot be verified, like one that exceeds `max_verified_body_size`.
+pub(crate) async fn get_body_and_streaming_body_with_callback_limit(
+    agent: &Agent,
+    response: &AgentResponseAny,
+    max_verified_body_size: Option<usize>,
+    max_verified_callbacks: Option<usize>,
     callbacks: &StreamingCallbackCount,
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     // if we already have the full body, we can return it early
@@ -67,7 +94,8 @@ pub async fn get_body_and_streaming_body(
             callbacks.clone(),
         ));
 
-        while body.len() <= max_body_size {
+        let max_callbacks = max_verified_callbacks.unwrap_or(usize::MAX);
+        while body.len() <= max_body_size && callback_count < max_callbacks {
             let Some((mut chunk, next_token)) = chunks.try_next().await? else {
                 break;
             };
@@ -82,8 +110,8 @@ pub async fn get_body_and_streaming_body(
             return Ok(HttpGatewayResponseBody::Right(Full::from(body)));
         }
 
-        // The last callback brought the body over the size limit, but did not end it: the stream
-        // would fail right after the collected part, so reject it before anything is served
+        // The last callback that the stream may make did not end the body: the stream would fail
+        // right after the collected part, so reject it before anything is served
         if token.is_some() && callback_count == MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT {
             return Err(callback_limit_exceeded());
         }
@@ -341,8 +369,7 @@ fn get_content_range_header_str(
     match (values.next(), values.next()) {
         (Some(value), None) => Ok(value),
         (None, _) => Err(AgentError::InvalidHttpResponse(
-            "missing Content-Range header in 206 response, or it is not covered by response verification"
-                .to_string(),
+            "missing Content-Range header in 206 response".to_string(),
         )),
         // Certification does not cover the order of headers, so the range would be ambiguous.
         (Some(_), Some(_)) => Err(AgentError::InvalidHttpResponse(
@@ -352,7 +379,7 @@ fn get_content_range_header_str(
 }
 
 /// Returns whether the Content-Range header of a 206 response is covered by its verification.
-fn is_content_range_trusted(
+pub(crate) fn is_content_range_trusted(
     response_headers: &Vec<HeaderField<'static>>,
     verification_info: Option<&VerificationInfo>,
 ) -> Result<bool, AgentError> {

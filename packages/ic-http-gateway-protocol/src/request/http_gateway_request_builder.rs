@@ -23,6 +23,7 @@ pub struct HttpGatewayRequestBuilder<'a> {
     args: HttpGatewayRequestBuilderArgs<'a>,
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
+    max_verified_streamed_body_callbacks: Option<usize>,
 }
 
 impl<'a> HttpGatewayRequestBuilder<'a> {
@@ -31,6 +32,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             args,
             skip_verification: false,
             max_verified_streamed_body_size: None,
+            max_verified_streamed_body_callbacks: None,
         }
     }
 
@@ -53,6 +55,9 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     ///
     /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
+    ///
+    /// [`set_max_verified_streamed_body_callbacks`](Self::set_max_verified_streamed_body_callbacks)
+    /// also limits the callbacks made to collect it.
     ///
     /// A streamed body that does not end within 1000 callbacks in all, those that collect it
     /// included, fails instead of ending as if it were complete.
@@ -79,6 +84,28 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
         self
     }
 
+    /// Sets the most callbacks made to collect a body streamed with a callback streaming
+    /// strategy so it can be verified (see
+    /// [`set_max_verified_streamed_body_size`](Self::set_max_verified_streamed_body_size)).
+    ///
+    /// The callbacks that collect a body are made one after the other before the response is
+    /// returned, so a body in many small chunks can take long to collect, even within the size
+    /// limit. If set, a body that does not end within this many callbacks is streamed without
+    /// verification, like one that exceeds the size limit, starting with the part collected so
+    /// far. If not set (the default), a body is collected until it ends or exceeds the size
+    /// limit, with up to 1000 callbacks.
+    ///
+    /// Has no effect unless a size limit is set, since streamed bodies are not collected
+    /// otherwise.
+    pub fn set_max_verified_streamed_body_callbacks(
+        &mut self,
+        max_verified_streamed_body_callbacks: Option<usize>,
+    ) -> &mut Self {
+        self.max_verified_streamed_body_callbacks = max_verified_streamed_body_callbacks;
+
+        self
+    }
+
     pub async fn send(self) -> HttpGatewayResponse {
         process_request(
             self.args.agent,
@@ -86,6 +113,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             self.args.request_args.canister_id,
             self.skip_verification,
             self.max_verified_streamed_body_size,
+            self.max_verified_streamed_body_callbacks,
         )
         .await
     }
