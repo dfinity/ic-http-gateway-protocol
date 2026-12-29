@@ -28,7 +28,8 @@ http-body-util.workspace = true
 bytes.workspace = true
 
 ic-agent.workspace = true
-ic-utils.workspace = true
+# `raw` gives the reply bytes of query calls, to decode them with a quota on the streaming token
+ic-utils = { workspace = true, features = ["raw"] }
 candid.workspace = true
 
 ic-http-certification.workspace = true

@@ -51,7 +51,11 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// is within the limit, but does not end within 1000 callbacks, is rejected, since no
     /// callbacks would be left to stream the rest of it. Up to this many bytes, plus one streamed
     /// chunk, are collected in memory for each such response, and verifying the collected body
-    /// takes a copy of it.
+    /// takes a copy of it. Besides, each response with a callback streaming strategy keeps one
+    /// streaming token, whatever the limit, for as long as its body is collected or streamed. A
+    /// reply whose token takes more than
+    /// [`MAX_STREAMING_TOKEN_DECODING_COST`](crate::MAX_STREAMING_TOKEN_DECODING_COST) to decode is
+    /// rejected, which bounds the token's size.
     ///
     /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
