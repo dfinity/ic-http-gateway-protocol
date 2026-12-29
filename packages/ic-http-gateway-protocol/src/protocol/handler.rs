@@ -56,6 +56,36 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
     })
 }
 
+/// Returns the value of the `Accept-Encoding` header that is sent to the canister for one with
+/// `value`: the `identity` coding is added to it, unless `value` excludes that coding, with
+/// `identity;q=0`, or with `*;q=0` and no weight for `identity`.
+fn sent_accept_encoding(value: &str) -> String {
+    let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
+    // The weight of a coding that the header lists: 1 unless its `q` parameter gives another.
+    let weight = |name: &str| {
+        encodings.iter().find_map(|encoding| {
+            let mut parts = encoding.split(';').map(str::trim);
+            parts
+                .next()
+                .filter(|coding| coding.eq_ignore_ascii_case(name))?;
+            let weight = parts.find_map(|parameter| {
+                let (key, weight) = parameter.split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| weight.trim().parse::<f32>().ok())
+                    .flatten()
+            });
+            Some(weight.unwrap_or(1.0))
+        })
+    };
+    let excludes_identity = weight("identity").or_else(|| weight("*")) == Some(0.0);
+    if !excludes_identity && !encodings.iter().any(|s| s.eq_ignore_ascii_case("identity")) {
+        encodings.push("identity");
+    };
+
+    encodings.join(", ")
+}
+
 fn convert_request(request: CanisterRequest) -> HttpGatewayResult<HttpRequest<'static>> {
     let uri = request.uri();
     let mut url = uri.path().to_string();
@@ -130,12 +160,7 @@ pub async fn process_request(
         .filter(|(name, _)| name != "x-request-id")
         .map(|(name, value)| {
             if name.eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER_NAME) {
-                let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
-                if !encodings.iter().any(|s| s.eq_ignore_ascii_case("identity")) {
-                    encodings.push("identity");
-                };
-
-                return (name.clone(), encodings.join(", "));
+                return (name.clone(), sent_accept_encoding(value));
             } else if name.eq_ignore_ascii_case(http_header::RANGE.as_ref())
                 || name.eq_ignore_ascii_case(http_header::IF_RANGE.as_ref())
             {
@@ -615,6 +640,35 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use http::Request;
+
+    #[test]
+    fn test_sent_accept_encoding() {
+        let inputs = [
+            ("gzip", "gzip, identity"),
+            ("gzip, deflate,br", "gzip, deflate, br, identity"),
+            ("*", "*, identity"),
+            ("gzip, *;q=0.5", "gzip, *;q=0.5, identity"),
+            ("gzip;q=0", "gzip;q=0, identity"),
+            // the coding is listed
+            ("gzip, identity", "gzip, identity"),
+            ("IDENTITY", "IDENTITY"),
+            ("gzip, identity;q=0.5", "gzip, identity;q=0.5, identity"),
+            // the coding is excluded
+            ("gzip, identity;q=0", "gzip, identity;q=0"),
+            ("gzip, Identity ; Q=0.000", "gzip, Identity ; Q=0.000"),
+            ("gzip, *;q=0", "gzip, *;q=0"),
+            ("gzip, * ;q=0.0", "gzip, * ;q=0.0"),
+            // a weight for the coding goes before the one for any other coding
+            ("*;q=0, identity;q=0.1", "*;q=0, identity;q=0.1, identity"),
+            ("*;q=0, identity", "*;q=0, identity"),
+            ("identity;q=0, *", "identity;q=0, *"),
+            // a weight that is not a number is ignored
+            ("gzip, *;q=none", "gzip, *;q=none, identity"),
+        ];
+        for (value, expected) in inputs {
+            assert_eq!(sent_accept_encoding(value), expected, "{value}");
+        }
+    }
 
     #[test]
     fn test_may_skip_certification() {
