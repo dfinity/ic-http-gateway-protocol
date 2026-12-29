@@ -56,29 +56,37 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
     })
 }
 
-/// Returns the value of the `Accept-Encoding` header that is sent to the canister for one with
-/// `value`: the `identity` coding is added to it, unless `value` excludes that coding, with
-/// `identity;q=0`, or with `*;q=0` and no weight for `identity`.
-fn sent_accept_encoding(value: &str) -> String {
-    let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
+/// Whether an `Accept-Encoding` header with `values`, one for each of its lines, excludes the
+/// `identity` coding: with `identity;q=0`, or with `*;q=0` and no weight for `identity`.
+fn excludes_identity_coding<'a>(values: impl Iterator<Item = &'a str> + Clone) -> bool {
     // The weight of a coding that the header lists: 1 unless its `q` parameter gives another.
     let weight = |name: &str| {
-        encodings.iter().find_map(|encoding| {
-            let mut parts = encoding.split(';').map(str::trim);
-            parts
-                .next()
-                .filter(|coding| coding.eq_ignore_ascii_case(name))?;
-            let weight = parts.find_map(|parameter| {
-                let (key, weight) = parameter.split_once('=')?;
-                key.trim()
-                    .eq_ignore_ascii_case("q")
-                    .then(|| weight.trim().parse::<f32>().ok())
-                    .flatten()
-            });
-            Some(weight.unwrap_or(1.0))
-        })
+        values
+            .clone()
+            .flat_map(|value| value.split(','))
+            .find_map(|encoding| {
+                let mut parts = encoding.split(';').map(str::trim);
+                parts
+                    .next()
+                    .filter(|coding| coding.eq_ignore_ascii_case(name))?;
+                let weight = parts.find_map(|parameter| {
+                    let (key, weight) = parameter.split_once('=')?;
+                    key.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| weight.trim().parse::<f32>().ok())
+                        .flatten()
+                });
+                Some(weight.unwrap_or(1.0))
+            })
     };
-    let excludes_identity = weight("identity").or_else(|| weight("*")) == Some(0.0);
+    weight("identity").or_else(|| weight("*")) == Some(0.0)
+}
+
+/// Returns the value that a line of the `Accept-Encoding` header with `value` is sent to the
+/// canister with: the `identity` coding is added to it, unless the header excludes that coding
+/// (see [excludes_identity_coding]).
+fn sent_accept_encoding(value: &str, excludes_identity: bool) -> String {
+    let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
     if !excludes_identity && !encodings.iter().any(|s| s.eq_ignore_ascii_case("identity")) {
         encodings.push("identity");
     };
@@ -154,13 +162,20 @@ pub async fn process_request(
     // the request with these headers, the one that the canister receives and can certify, and
     // so are the further chunks of a 206 response, which are requested with them as well, so
     // that the canister selects the same representation for every chunk.
+    let excludes_identity = excludes_identity_coding(
+        http_request
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER_NAME))
+            .map(|(_, value)| value.as_str()),
+    );
     let sent_headers = http_request
         .headers()
         .iter()
         .filter(|(name, _)| name != "x-request-id")
         .map(|(name, value)| {
             if name.eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER_NAME) {
-                return (name.clone(), sent_accept_encoding(value));
+                return (name.clone(), sent_accept_encoding(value, excludes_identity));
             } else if name.eq_ignore_ascii_case(http_header::RANGE.as_ref())
                 || name.eq_ignore_ascii_case(http_header::IF_RANGE.as_ref())
             {
@@ -643,30 +658,51 @@ mod tests {
 
     #[test]
     fn test_sent_accept_encoding() {
-        let inputs = [
-            ("gzip", "gzip, identity"),
-            ("gzip, deflate,br", "gzip, deflate, br, identity"),
-            ("*", "*, identity"),
-            ("gzip, *;q=0.5", "gzip, *;q=0.5, identity"),
-            ("gzip;q=0", "gzip;q=0, identity"),
+        // the lines of an Accept-Encoding header, and the lines that are sent for them
+        let inputs: [(&[&str], &[&str]); 21] = [
+            (&["gzip"], &["gzip, identity"]),
+            (&["gzip, deflate,br"], &["gzip, deflate, br, identity"]),
+            (&["*"], &["*, identity"]),
+            (&["gzip, *;q=0.5"], &["gzip, *;q=0.5, identity"]),
+            (&["gzip;q=0"], &["gzip;q=0, identity"]),
+            (&["gzip", "br"], &["gzip, identity", "br, identity"]),
             // the coding is listed
-            ("gzip, identity", "gzip, identity"),
-            ("IDENTITY", "IDENTITY"),
-            ("gzip, identity;q=0.5", "gzip, identity;q=0.5, identity"),
+            (&["gzip, identity"], &["gzip, identity"]),
+            (&["IDENTITY"], &["IDENTITY"]),
+            (
+                &["gzip, identity;q=0.5"],
+                &["gzip, identity;q=0.5, identity"],
+            ),
+            (&["gzip", "identity"], &["gzip, identity", "identity"]),
             // the coding is excluded
-            ("gzip, identity;q=0", "gzip, identity;q=0"),
-            ("gzip, Identity ; Q=0.000", "gzip, Identity ; Q=0.000"),
-            ("gzip, *;q=0", "gzip, *;q=0"),
-            ("gzip, * ;q=0.0", "gzip, * ;q=0.0"),
+            (&["gzip, identity;q=0"], &["gzip, identity;q=0"]),
+            (&["gzip, Identity ; Q=0.000"], &["gzip, Identity ; Q=0.000"]),
+            (&["gzip, *;q=0"], &["gzip, *;q=0"]),
+            (&["gzip, * ;q=0.0"], &["gzip, * ;q=0.0"]),
+            // by another line of the header
+            (&["gzip", "*;q=0"], &["gzip", "*;q=0"]),
+            (&["identity;q=0", "gzip, br"], &["identity;q=0", "gzip, br"]),
             // a weight for the coding goes before the one for any other coding
-            ("*;q=0, identity;q=0.1", "*;q=0, identity;q=0.1, identity"),
-            ("*;q=0, identity", "*;q=0, identity"),
-            ("identity;q=0, *", "identity;q=0, *"),
+            (
+                &["*;q=0, identity;q=0.1"],
+                &["*;q=0, identity;q=0.1, identity"],
+            ),
+            (&["*;q=0, identity"], &["*;q=0, identity"]),
+            (
+                &["*;q=0", "identity;q=0.1"],
+                &["*;q=0, identity", "identity;q=0.1, identity"],
+            ),
+            (&["identity;q=0, *"], &["identity;q=0, *"]),
             // a weight that is not a number is ignored
-            ("gzip, *;q=none", "gzip, *;q=none, identity"),
+            (&["gzip, *;q=none"], &["gzip, *;q=none, identity"]),
         ];
-        for (value, expected) in inputs {
-            assert_eq!(sent_accept_encoding(value), expected, "{value}");
+        for (values, expected) in inputs {
+            let excludes_identity = excludes_identity_coding(values.iter().copied());
+            let sent = values
+                .iter()
+                .map(|value| sent_accept_encoding(value, excludes_identity))
+                .collect::<Vec<_>>();
+            assert_eq!(sent, expected, "{values:?}");
         }
     }
 
