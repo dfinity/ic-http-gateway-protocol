@@ -1,20 +1,31 @@
 use crate::HttpGatewayResult;
 use candid::Principal;
-use ic_agent::Agent;
+use ic_agent::{Agent, AgentError};
 use ic_http_certification::{HttpRequest, HttpResponse};
 use ic_response_verification::{
-    types::VerificationInfo, verify_request_response_pair, MIN_VERIFICATION_VERSION,
+    types::VerificationInfo, verify_request_response_pair, ResponseVerificationError,
+    MAX_VERIFICATION_VERSION,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CERT_TIME_OFFSET_NS: u128 = 300_000_000_000;
 
-pub fn validate(
+/// The canister metadata that lists the response verification versions the canister supports,
+/// as comma-separated decimal numbers.
+const SUPPORTED_CERTIFICATE_VERSIONS: &str = "supported_certificate_versions";
+
+/// Verifies the response with a verification version of at least `min_verification_version`.
+///
+/// Responses are requested with [MAX_VERIFICATION_VERSION], but the version that is used is the
+/// one the response claims, so a response verified with a lower version is only accepted if the
+/// certified metadata of the canister shows that it does not support a higher one.
+pub async fn validate(
     agent: &Agent,
     canister_id: &Principal,
-    request: HttpRequest,
-    response: HttpResponse,
+    request: HttpRequest<'_>,
+    response: HttpResponse<'_>,
     skip_verification: bool,
+    min_verification_version: u8,
 ) -> HttpGatewayResult<Option<VerificationInfo>> {
     if skip_verification {
         // TODO: Remove this (FOLLOW-483)
@@ -31,9 +42,58 @@ pub fn validate(
         get_current_time_in_ns(),
         MAX_CERT_TIME_OFFSET_NS,
         ic_public_key.as_slice(),
-        MIN_VERIFICATION_VERSION,
+        min_verification_version,
     )?;
+    if verification_info.verification_version < u16::from(MAX_VERIFICATION_VERSION) {
+        check_no_higher_version_supported(
+            agent,
+            canister_id,
+            verification_info.verification_version,
+        )
+        .await?;
+    }
     Ok(Some(verification_info))
+}
+
+/// Fails unless the certified `supported_certificate_versions` metadata of the canister shows
+/// that it supports no version above `version` that could have been used instead.
+/// Only a certified absence of the metadata means that the canister supports version 1 only:
+/// a lookup that fails for any other reason fails the verification.
+async fn check_no_higher_version_supported(
+    agent: &Agent,
+    canister_id: &Principal,
+    version: u16,
+) -> HttpGatewayResult<()> {
+    let supported_versions = match agent
+        .read_state_canister_metadata(*canister_id, SUPPORTED_CERTIFICATE_VERSIONS)
+        .await
+    {
+        Ok(supported_versions) => supported_versions,
+        Err(AgentError::LookupPathAbsent(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let downgrade_error =
+        |supported_version: u8| ResponseVerificationError::RequestedVerificationVersionMismatch {
+            min_requested_verification_version: supported_version,
+            requested_version: u8::try_from(version).unwrap_or(u8::MAX),
+        };
+    // Metadata that cannot be parsed is taken to list a higher version.
+    let supported_versions = std::str::from_utf8(&supported_versions)
+        .map_err(|_| downgrade_error(MAX_VERIFICATION_VERSION))?;
+    for supported_version in supported_versions
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let supported_version = supported_version
+            .parse::<u16>()
+            .map_err(|_| downgrade_error(MAX_VERIFICATION_VERSION))?;
+        if supported_version > version && supported_version <= u16::from(MAX_VERIFICATION_VERSION) {
+            return Err(downgrade_error(supported_version as u8).into());
+        }
+    }
+    Ok(())
 }
 
 fn get_current_time_in_ns() -> u128 {

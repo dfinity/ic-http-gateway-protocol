@@ -3,6 +3,7 @@ use bytes::Bytes;
 use candid::Principal;
 use http::Request;
 use ic_agent::Agent;
+use ic_response_verification::MIN_VERIFICATION_VERSION;
 
 pub struct HttpGatewayRequestArgs {
     /// The request to make to the canister.
@@ -24,6 +25,7 @@ pub struct HttpGatewayRequestBuilder<'a> {
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
     max_verified_streamed_body_callbacks: Option<usize>,
+    min_verification_version: u8,
 }
 
 impl<'a> HttpGatewayRequestBuilder<'a> {
@@ -33,6 +35,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             skip_verification: false,
             max_verified_streamed_body_size: None,
             max_verified_streamed_body_callbacks: None,
+            min_verification_version: MIN_VERIFICATION_VERSION,
         }
     }
 
@@ -106,6 +109,20 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
         self
     }
 
+    /// Sets the lowest response verification version with which a response is accepted
+    /// (1 by default).
+    ///
+    /// Responses are requested with the highest version that is supported. A response verified
+    /// with a version below this one is rejected with an error response. Whatever this setting,
+    /// a response verified with a lower version than requested is only accepted if the certified
+    /// `supported_certificate_versions` metadata of the canister is absent, or lists no higher
+    /// version that is supported.
+    pub fn set_min_verification_version(&mut self, min_verification_version: u8) -> &mut Self {
+        self.min_verification_version = min_verification_version;
+
+        self
+    }
+
     pub async fn send(self) -> HttpGatewayResponse {
         process_request(
             self.args.agent,
@@ -114,6 +131,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             self.skip_verification,
             self.max_verified_streamed_body_size,
             self.max_verified_streamed_body_callbacks,
+            self.min_verification_version,
         )
         .await
     }

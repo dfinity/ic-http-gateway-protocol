@@ -9,7 +9,9 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full};
 use ic_agent::{Agent, AgentError};
 use ic_http_certification::{HttpRequest, HttpResponse, StatusCode};
-use ic_response_verification::{types::VerificationInfo, MAX_VERIFICATION_VERSION};
+use ic_response_verification::{
+    types::VerificationInfo, MAX_VERIFICATION_VERSION, MIN_VERIFICATION_VERSION,
+};
 use ic_utils::interfaces::http_request::HeaderField;
 use ic_utils::{
     call::SyncCall,
@@ -220,6 +222,8 @@ struct StreamState<'a> {
     pub total_length: usize,
     pub fetched_length: usize,
     pub skip_verification: bool,
+    /// The lowest response verification version accepted for the chunks.
+    pub min_verification_version: u8,
     /// The number of calls that can still be made to fetch further chunks.
     pub remaining_calls: usize,
 }
@@ -235,6 +239,7 @@ pub(crate) async fn get_206_stream_response_body_and_total_length(
     response_headers: &Vec<HeaderField<'static>>,
     response_206_body: HttpGatewayResponseBody,
     skip_verification: bool,
+    min_verification_version: u8,
 ) -> Result<(HttpGatewayResponseBody, usize), AgentError> {
     let HttpGatewayResponseBody::Right(body) = response_206_body else {
         return Err(AgentError::InvalidHttpResponse(
@@ -248,13 +253,16 @@ pub(crate) async fn get_206_stream_response_body_and_total_length(
         .expect("missing streamed chunk body")
         .to_bytes()
         .to_vec();
-    let stream_state = get_initial_stream_state(
-        http_request,
-        canister_id,
-        response_headers,
-        streamed_body.len(),
-        skip_verification,
-    )?;
+    let stream_state = StreamState {
+        min_verification_version,
+        ..get_initial_stream_state(
+            http_request,
+            canister_id,
+            response_headers,
+            streamed_body.len(),
+            skip_verification,
+        )?
+    };
     let content_length = stream_state.total_length;
 
     let body_stream = create_206_body_stream(agent.clone(), stream_state, streamed_body);
@@ -473,6 +481,7 @@ fn get_initial_stream_state<'a>(
             .saturating_sub(range_values.range_begin)
             + 1,
         skip_verification,
+        min_verification_version: MIN_VERIFICATION_VERSION,
         remaining_calls,
     })
 }
@@ -586,7 +595,9 @@ fn create_206_stream(
                 http_request,
                 response,
                 stream_state.skip_verification,
-            );
+                stream_state.min_verification_version,
+            )
+            .await;
 
             let verification_info = validation_result.map_err(|e| {
                 AgentError::InvalidHttpResponse(format!(
@@ -1001,6 +1012,7 @@ mod tests {
             total_length: 3,
             fetched_length: 3,
             skip_verification: false,
+            min_verification_version: MIN_VERIFICATION_VERSION,
             remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
         };
         let frames = BodyExt::collect(create_206_body_stream(agent, stream_state, vec![1, 2, 3]))
@@ -1064,6 +1076,7 @@ mod tests {
     mod continuation {
         use super::*;
         use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use ic_certification::{labeled, leaf};
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
@@ -1130,6 +1143,7 @@ mod tests {
                 total_length: 6,
                 fetched_length: 3,
                 skip_verification,
+                min_verification_version: MIN_VERIFICATION_VERSION,
                 remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
             };
             let agent = replica.agent(certifier.root_key());
@@ -1288,6 +1302,48 @@ mod tests {
                 assert_rejected(&chunks, "uncertified Content-Range header");
                 assert_eq!(calls, 1);
             }
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_continuation_if_canister_supports_v2() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v1("/some_file", &mut chunk);
+            let chunk = encode_http_response(&chunk);
+            let replica = MockReplica::with_read_state_reply(
+                move |_| chunk.clone(),
+                |canister_id| {
+                    TestCertifier::new(canister_id).read_state_reply(labeled(
+                        "supported_certificate_versions",
+                        leaf(b"1,2".to_vec()),
+                    ))
+                },
+            );
+
+            let stream_state = StreamState {
+                http_request: HttpRequest::get("/some_file").build(),
+                canister_id,
+                total_length: 6,
+                fetched_length: 3,
+                skip_verification: false,
+                min_verification_version: MIN_VERIFICATION_VERSION,
+                remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+            };
+            let agent = replica.agent(certifier.root_key());
+            let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
+                .into_data_stream()
+                .collect::<Vec<_>>()
+                .await;
+
+            assert_rejected(&chunks, "lower than the minimum requested version 2");
         }
 
         #[tokio::test]
