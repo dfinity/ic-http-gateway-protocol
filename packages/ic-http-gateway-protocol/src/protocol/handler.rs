@@ -3,14 +3,16 @@ use crate::{
     get_206_stream_response_body_and_total_length, get_206_trusted_headers,
     get_body_and_streaming_body_with_callback_limit, is_content_range_trusted, AgentResponseAny,
     CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
-    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
+    HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult, ResponseBodyStream,
     StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
     UNCERTIFIED_CONTENT_RANGE_ERROR,
 };
 use candid::Principal;
+use futures::{future, stream, StreamExt};
 use http::header as http_header;
-use http::{Response, StatusCode};
-use http_body_util::{BodyExt, Either, Full};
+use http::{Method, Response, StatusCode};
+use http_body::Body;
+use http_body_util::{BodyExt, Either, Full, StreamBody};
 use ic_agent::{
     agent::{RejectCode, RejectResponse},
     Agent, AgentError,
@@ -44,6 +46,112 @@ fn create_err_response(status_code: StatusCode, msg: &str) -> CanisterResponse {
     );
 
     response
+}
+
+/// Headers of the canister response that describe how its message is framed or how its connection
+/// is managed. They do not apply to the response returned to the HTTP server, which frames it from
+/// its body, so they are never copied from the canister response.
+const HOP_BY_HOP_HEADERS: [&str; 7] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Makes the framing headers of `response`, whose other headers may come from the canister,
+/// agree with its body, so that an HTTP server never sends a body that its headers contradict.
+///
+/// Hop-by-hop headers are removed. A `Content-Length` header is kept only if it is one decimal
+/// length: a known-length body gets its own length in place of it, and a streamed body fails
+/// unless it has exactly that length. A response that has no body on the wire (to a `HEAD`
+/// request, or with status 204 or 304) keeps the length it states, e.g. that of a `GET` response.
+fn frame_response(response: CanisterResponse, is_head_request: bool) -> CanisterResponse {
+    let (mut parts, body) = response.into_parts();
+    for name in HOP_BY_HOP_HEADERS {
+        parts.headers.remove(name);
+    }
+
+    let mut lengths = parts.headers.get_all(http_header::CONTENT_LENGTH).iter();
+    let content_length = match (lengths.next(), lengths.next()) {
+        (Some(value), None)
+            if !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_digit) =>
+        {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+        }
+        _ => None,
+    };
+    let has_body = !is_head_request
+        && parts.status != StatusCode::NO_CONTENT
+        && parts.status != StatusCode::NOT_MODIFIED;
+
+    let body = match (body, content_length) {
+        (Either::Right(body), _) if has_body => {
+            if parts.headers.contains_key(http_header::CONTENT_LENGTH) {
+                // a `Full` body knows its exact length
+                parts.headers.insert(
+                    http_header::CONTENT_LENGTH,
+                    http_header::HeaderValue::from(body.size_hint().lower()),
+                );
+            }
+            Either::Right(body)
+        }
+        (Either::Left(body), Some(length)) if has_body => {
+            Either::Left(with_exact_length(body, length))
+        }
+        (body, content_length) => {
+            if content_length.is_none() {
+                parts.headers.remove(http_header::CONTENT_LENGTH);
+            }
+            body
+        }
+    };
+
+    Response::from_parts(parts, body)
+}
+
+/// Fails `body` unless it has exactly `length` bytes, so that a stream that ends without an error
+/// always agrees with its `Content-Length` header.
+fn with_exact_length(body: ResponseBodyStream, length: u64) -> ResponseBodyStream {
+    let length_error = move || {
+        AgentError::InvalidHttpResponse(format!(
+            "Streamed body does not have the length of its Content-Length header: {length}"
+        ))
+    };
+
+    let frames = body
+        .map(Some)
+        .chain(stream::once(future::ready(None)))
+        // the remaining length, or `None` once the stream has failed
+        .scan(Some(length), move |remaining, item| {
+            let Some(left) = *remaining else {
+                return future::ready(None);
+            };
+            let item = match item {
+                Some(Ok(frame)) => match frame.data_ref().map(|data| data.len() as u64) {
+                    Some(len) if len > left => Err(length_error()),
+                    Some(len) => {
+                        *remaining = Some(left - len);
+                        Ok(frame)
+                    }
+                    None => Ok(frame),
+                },
+                Some(Err(e)) => Err(e),
+                None if left == 0 => return future::ready(None),
+                None => Err(length_error()),
+            };
+            if item.is_err() {
+                *remaining = None;
+            }
+            future::ready(Some(item))
+        });
+
+    StreamBody::new(frames.boxed())
 }
 
 /// Whether the canister may certifiably skip verification for a response, as its
@@ -118,6 +226,7 @@ pub async fn process_request(
         }
     };
 
+    let is_head_request = http_request.method() == Method::HEAD;
     let canister = HttpRequestCanister::create(agent, canister_id);
     let mut is_range_request = false;
     let header_fields = http_request
@@ -520,7 +629,7 @@ pub async fn process_request(
     };
 
     HttpGatewayResponse {
-        canister_response: response,
+        canister_response: frame_response(response, is_head_request),
         metadata: HttpGatewayResponseMetadata {
             upgraded_to_update_call: is_update_call,
             response_verification_version,
@@ -1740,6 +1849,223 @@ mod tests {
 
             assert!(response.metadata.upgraded_to_update_call);
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+    }
+
+    mod framing {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use http_body::Frame;
+        use ic_http_certification::{
+            DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
+        };
+
+        const BODY: &[u8] = b"hello world";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Certification {
+            None,
+            V1,
+            V2Skip,
+            V2Headers,
+        }
+
+        const CERTIFICATIONS: [Certification; 4] = [
+            Certification::None,
+            Certification::V1,
+            Certification::V2Skip,
+            Certification::V2Headers,
+        ];
+
+        /// Requests `/` with `method` from a replica that answers with a 200 response with
+        /// `headers` and `body`, certified with `certification`, its headers included.
+        async fn request(
+            method: Method,
+            headers: &[(&str, &str)],
+            body: &[u8],
+            certification: Certification,
+        ) -> HttpGatewayResponse {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let http_request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_headers(
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                )
+                .with_body(body.to_vec())
+                .build();
+            match certification {
+                Certification::None => {}
+                Certification::V1 => certifier.certify_v1("/", &mut response),
+                Certification::V2Skip => {
+                    certifier.certify_v2(&http_request, &mut response, &DefaultCelExpression::Skip)
+                }
+                Certification::V2Headers => {
+                    let names = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+                    let cel_expr = DefaultCelBuilder::response_only_certification()
+                        .with_response_certification(
+                            DefaultResponseCertification::certified_response_headers(names),
+                        )
+                        .build();
+                    certifier.certify_v2(
+                        &http_request,
+                        &mut response,
+                        &DefaultCelExpression::ResponseOnly(cel_expr),
+                    );
+                }
+            }
+            let encoded = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| encoded.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .method(method)
+                .uri("/")
+                .body(Bytes::new())
+                .unwrap();
+            let skip_verification = matches!(certification, Certification::None);
+            process_request(&agent, request, canister_id, skip_verification, None, None).await
+        }
+
+        fn content_lengths(response: &CanisterResponse) -> Vec<&str> {
+            response
+                .headers()
+                .get_all(http_header::CONTENT_LENGTH)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn should_give_full_body_its_own_content_length() {
+            let lengths: [&[&str]; 7] = [
+                &["11"],
+                &["3"],
+                &["100"],
+                &["abc"],
+                &["+11"],
+                &["11", "11"],
+                &["3", "11"],
+            ];
+            for certification in CERTIFICATIONS {
+                for values in lengths {
+                    let headers = values
+                        .iter()
+                        .map(|value| ("content-length", *value))
+                        .collect::<Vec<_>>();
+                    let response = request(Method::GET, &headers, BODY, certification).await;
+
+                    let response = response.canister_response;
+                    assert_eq!(response.status(), StatusCode::OK, "{certification:?}");
+                    assert_eq!(content_lengths(&response), ["11"], "{certification:?}");
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, BODY);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn should_not_add_content_length_to_full_body() {
+            for certification in CERTIFICATIONS {
+                let response = request(Method::GET, &[], BODY, certification).await;
+
+                assert!(content_lengths(&response.canister_response).is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn should_remove_hop_by_hop_headers() {
+            let headers = [
+                ("transfer-encoding", "chunked"),
+                ("connection", "keep-alive"),
+                ("keep-alive", "timeout=5"),
+                ("proxy-connection", "keep-alive"),
+                ("te", "trailers"),
+                ("trailer", "expires"),
+                ("upgrade", "websocket"),
+                ("content-type", "text/plain"),
+            ];
+            for certification in CERTIFICATIONS {
+                let response = request(Method::GET, &headers, BODY, certification).await;
+
+                let response = response.canister_response;
+                assert_eq!(response.status(), StatusCode::OK, "{certification:?}");
+                for name in HOP_BY_HOP_HEADERS {
+                    assert!(!response.headers().contains_key(name), "{certification:?}");
+                }
+                assert_eq!(response.headers()[http_header::CONTENT_TYPE], "text/plain");
+            }
+        }
+
+        #[tokio::test]
+        async fn should_keep_single_content_length_of_head_response() {
+            let inputs: [(&[&str], &[&str]); 4] = [
+                (&["11"], &["11"]),
+                (&["abc"], &[]),
+                (&["11", "11"], &[]),
+                (&[], &[]),
+            ];
+            for (values, expected) in inputs {
+                let headers = values
+                    .iter()
+                    .map(|value| ("content-length", *value))
+                    .collect::<Vec<_>>();
+                let response = request(Method::HEAD, &headers, &[], Certification::None).await;
+
+                assert_eq!(content_lengths(&response.canister_response), expected);
+            }
+        }
+
+        fn streamed_response(
+            content_lengths: &[&str],
+            chunks: &[&'static [u8]],
+        ) -> CanisterResponse {
+            let frames = chunks
+                .iter()
+                .map(|chunk| Ok(Frame::data(Bytes::from_static(chunk))))
+                .collect::<Vec<_>>();
+            let mut response =
+                Response::new(Either::Left(StreamBody::new(stream::iter(frames).boxed())));
+            for value in content_lengths {
+                response.headers_mut().append(
+                    http_header::CONTENT_LENGTH,
+                    http_header::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            response
+        }
+
+        #[tokio::test]
+        async fn should_fail_stream_without_length_of_content_length() {
+            let inputs: [(&str, &[&'static [u8]], bool); 5] = [
+                ("11", &[b"hello", b" world"], true),
+                ("0", &[], true),
+                ("3", &[b"hello", b" world"], false),
+                ("100", &[b"hello", b" world"], false),
+                ("5", &[b"hello", b" world"], false),
+            ];
+            for (content_length, chunks, is_ok) in inputs {
+                let response = frame_response(streamed_response(&[content_length], chunks), false);
+
+                assert_eq!(content_lengths(&response), [content_length]);
+                let body = response.into_body().collect().await;
+                assert_eq!(body.is_ok(), is_ok, "{content_length}");
+            }
+        }
+
+        #[tokio::test]
+        async fn should_remove_invalid_content_length_of_stream() {
+            let inputs: [&[&str]; 3] = [&["abc"], &["11", "11"], &["-1"]];
+            for values in inputs {
+                let response = frame_response(streamed_response(values, &[b"hello world"]), false);
+
+                assert!(content_lengths(&response).is_empty());
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, BODY);
+            }
         }
     }
 }
