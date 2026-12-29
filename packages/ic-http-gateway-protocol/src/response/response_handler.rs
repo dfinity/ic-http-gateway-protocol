@@ -228,19 +228,15 @@ struct StreamState<'a> {
 }
 
 /// The headers that identify the representation of an asset that a chunk belongs to.
-const REPRESENTATION_HEADERS: [http::header::HeaderName; 4] = [
-    http::header::ETAG,
-    http::header::LAST_MODIFIED,
-    http::header::CONTENT_ENCODING,
-    http::header::CONTENT_TYPE,
-];
+const REPRESENTATION_HEADERS: [&str; 4] =
+    ["Content-Encoding", "Content-Type", "ETag", "Last-Modified"];
 
 /// Returns the representation of an asset that a chunk with `trusted_headers` belongs to: its
-/// [REPRESENTATION_HEADERS], with lowercase names, sorted, since certification does not cover
-/// the order of headers.
+/// [REPRESENTATION_HEADERS], with lowercase names, in the order of [REPRESENTATION_HEADERS].
 ///
-/// For the same reason, this fails if the chunk has more than one `Content-Encoding` header:
-/// together they would be an ordered list of codings, whose order cannot be trusted.
+/// Fails if the chunk has more than one of any of these headers. Certification does not cover
+/// the order of headers, so their value would be ambiguous: clients may take the first or the
+/// last `Content-Type`, and several `Content-Encoding` headers are an ordered list of codings.
 ///
 /// `trusted_headers` must only contain headers covered by the verification of the chunk (see
 /// [get_206_trusted_headers]), so that chunks that certify different values for these headers
@@ -255,25 +251,22 @@ const REPRESENTATION_HEADERS: [http::header::HeaderName; 4] = [
 fn get_representation(
     trusted_headers: &[HeaderField<'static>],
 ) -> Result<Vec<(String, String)>, AgentError> {
-    let mut representation = trusted_headers
-        .iter()
-        .filter(|HeaderField(name, _)| {
-            REPRESENTATION_HEADERS
-                .iter()
-                .any(|header| name.eq_ignore_ascii_case(header.as_str()))
-        })
-        .map(|HeaderField(name, value)| (name.to_ascii_lowercase(), value.to_string()))
-        .collect::<Vec<_>>();
-    let content_encodings = representation
-        .iter()
-        .filter(|(name, _)| name == http::header::CONTENT_ENCODING.as_str())
-        .count();
-    if content_encodings > 1 {
-        return Err(AgentError::InvalidHttpResponse(
-            "multiple Content-Encoding headers in 206 response".to_string(),
-        ));
+    let mut representation = vec![];
+    for header in REPRESENTATION_HEADERS {
+        let mut values = trusted_headers
+            .iter()
+            .filter(|HeaderField(name, _)| name.eq_ignore_ascii_case(header))
+            .map(|HeaderField(_, value)| value.to_string());
+        match (values.next(), values.next()) {
+            (Some(value), None) => representation.push((header.to_ascii_lowercase(), value)),
+            (None, _) => {}
+            (Some(_), Some(_)) => {
+                return Err(AgentError::InvalidHttpResponse(format!(
+                    "multiple {header} headers in 206 response"
+                )))
+            }
+        }
     }
-    representation.sort();
     Ok(representation)
 }
 
@@ -1114,16 +1107,36 @@ mod tests {
     }
 
     #[test]
-    fn should_fail_get_representation_with_multiple_content_encoding_headers() {
-        // Either order of the headers has the same certification, but another list of codings.
+    fn should_fail_get_representation_with_multiple_headers_of_the_same_name() {
+        // Either order of the headers has the same certification, but e.g. another list of
+        // codings, or another content type for a client that takes the first one.
         let inputs = [
-            headers(&[("Content-Encoding", "gzip"), ("content-encoding", "br")]),
-            headers(&[("content-encoding", "br"), ("Content-Encoding", "gzip")]),
-            headers(&[("Content-Encoding", "gzip"), ("Content-Encoding", "gzip")]),
+            (("Content-Encoding", "gzip"), ("content-encoding", "br")),
+            (("content-encoding", "br"), ("Content-Encoding", "gzip")),
+            (("Content-Encoding", "gzip"), ("Content-Encoding", "gzip")),
+            (
+                ("Content-Type", "text/html"),
+                ("content-type", "text/plain"),
+            ),
+            (
+                ("content-type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ),
+            (("ETag", "\"v1\""), ("etag", "\"v2\"")),
+            (
+                ("Last-Modified", "some date"),
+                ("LAST-MODIFIED", "other date"),
+            ),
         ];
-        for input in inputs {
+        for (first, second) in inputs {
+            let input = headers(&[("Content-Range", "bytes 0-2/6"), first, second]);
             let result = get_representation(&input);
-            assert_matches!(result, Err(e) if e.to_string().contains("multiple Content-Encoding headers"));
+            let error = format!("multiple {} headers", first.0.to_ascii_lowercase());
+            assert_matches!(
+                result,
+                Err(e) if e.to_string().to_ascii_lowercase().contains(&error),
+                "{first:?}"
+            );
         }
     }
 
