@@ -1347,6 +1347,55 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_reject_v1_continuation_below_min_verification_version() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v1("/some_file", &mut chunk);
+            let chunk = encode_http_response(&chunk);
+            // The canister has no metadata, so a v1 chunk is only rejected for its version if
+            // the minimum version of the stream is the one given for the first chunk.
+            let inputs = [
+                (MIN_VERIFICATION_VERSION, "uncertified Content-Range header"),
+                (
+                    2,
+                    "The requested verification version 1 is lower than the minimum requested \
+                    version 2",
+                ),
+            ];
+            for (min_verification_version, error) in inputs {
+                let chunk = chunk.clone();
+                let replica = MockReplica::new(move |_| chunk.clone());
+                let agent = replica.agent(certifier.root_key());
+
+                let result = get_206_stream_response_body_and_total_length(
+                    &agent,
+                    HttpRequest::get("/some_file").build(),
+                    canister_id,
+                    &content_range_headers("bytes 0-2/6"),
+                    HttpGatewayResponseBody::Right(Full::from(vec![1, 2, 3])),
+                    false,
+                    min_verification_version,
+                )
+                .await;
+
+                let Ok((HttpGatewayResponseBody::Left(body), 6)) = result else {
+                    panic!("failed to stream the first chunk of 6 bytes");
+                };
+                let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+                assert_rejected(&chunks, error);
+                assert_eq!(replica.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
         async fn should_reject_continuation_with_unexpected_status_code() {
             for skip_verification in [true, false] {
                 let (chunks, calls) =

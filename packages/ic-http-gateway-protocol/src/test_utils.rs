@@ -7,7 +7,7 @@ use ic_agent::{
     agent::{Envelope, HttpService},
     to_request_id, Agent, AgentError, TransportCallResponse,
 };
-use ic_certification::{empty, fork, labeled, leaf, Certificate, HashTree};
+use ic_certification::{empty, fork, labeled, leaf, Certificate, Delegation, HashTree};
 use ic_http_certification::{
     utils::add_v2_certificate_header, DefaultCelExpression, HttpCertification,
     HttpCertificationPath, HttpCertificationTree, HttpCertificationTreeEntry, HttpRequest,
@@ -79,10 +79,33 @@ impl TestCertifier {
     /// Returns the CBOR-encoded response of the `read_state` endpoint with a certificate of
     /// `metadata` as the canister's metadata tree, for the current time.
     pub(crate) fn read_state_reply(&self, metadata: HashTree) -> Vec<u8> {
-        let certificate = self.certificate_of(labeled(
-            "canister",
-            labeled(self.canister_id.as_slice(), labeled("metadata", metadata)),
-        ));
+        self.read_state_reply_with_delegation(metadata, None)
+    }
+
+    /// Returns the CBOR-encoded response of the `read_state` endpoint with a certificate that
+    /// states that the canister has no metadata, but cannot be authenticated: its delegation, a
+    /// certificate signed with the root key, proves that the subnet that it names has no
+    /// canister ranges, so verifying the certificate fails with an absent path.
+    pub(crate) fn read_state_reply_with_absent_delegation_path(&self) -> Vec<u8> {
+        let delegation = Delegation {
+            subnet_id: vec![5, 6, 7, 8],
+            certificate: self.certificate_of(labeled("subnet", empty())),
+        };
+        self.read_state_reply_with_delegation(empty(), Some(delegation))
+    }
+
+    fn read_state_reply_with_delegation(
+        &self,
+        metadata: HashTree,
+        delegation: Option<Delegation>,
+    ) -> Vec<u8> {
+        let certificate = self.certificate_with_delegation(
+            labeled(
+                "canister",
+                labeled(self.canister_id.as_slice(), labeled("metadata", metadata)),
+            ),
+            delegation,
+        );
         serde_cbor::to_vec(&serde_cbor::Value::Map(
             [(
                 serde_cbor::Value::Text("certificate".to_string()),
@@ -96,6 +119,16 @@ impl TestCertifier {
     /// Returns a CBOR-encoded certificate of `tree`, whose labels must sort before "time",
     /// for the current time.
     fn certificate_of(&self, tree: HashTree) -> Vec<u8> {
+        self.certificate_with_delegation(tree, None)
+    }
+
+    /// Like [Self::certificate_of], with `delegation` as the delegation of the certificate,
+    /// which is signed with the root key whatever the delegation.
+    fn certificate_with_delegation(
+        &self,
+        tree: HashTree,
+        delegation: Option<Delegation>,
+    ) -> Vec<u8> {
         let mut time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -117,7 +150,7 @@ impl TestCertifier {
         serde_cbor::to_vec(&Certificate {
             tree,
             signature,
-            delegation: None,
+            delegation,
         })
         .unwrap()
     }

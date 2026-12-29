@@ -1785,6 +1785,21 @@ mod tests {
             metadata: impl Fn() -> HashTree + Send + Sync + 'static,
             min_verification_version: u8,
         ) -> HttpGatewayResponse {
+            request_response_with_read_state_reply(
+                version,
+                move |canister_id| TestCertifier::new(canister_id).read_state_reply(metadata()),
+                min_verification_version,
+            )
+            .await
+        }
+
+        /// Like [request_response], while the replica answers `read_state` requests for a
+        /// canister with `read_state_reply`.
+        async fn request_response_with_read_state_reply(
+            version: u16,
+            read_state_reply: impl Fn(Principal) -> Vec<u8> + Send + Sync + 'static,
+            min_verification_version: u8,
+        ) -> HttpGatewayResponse {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let certifier = TestCertifier::new(canister_id);
             let request = HttpRequest::get("/").build();
@@ -1810,10 +1825,8 @@ mod tests {
             }
             response.add_header((FORGED_HEADER.0.to_string(), FORGED_HEADER.1.to_string()));
             let reply = encode_http_response(&response);
-            let replica = MockReplica::with_read_state_reply(
-                move |_| reply.clone(),
-                move |canister_id| TestCertifier::new(canister_id).read_state_reply(metadata()),
-            );
+            let replica =
+                MockReplica::with_read_state_reply(move |_| reply.clone(), read_state_reply);
 
             let agent = replica.agent(certifier.root_key());
             let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
@@ -1902,6 +1915,28 @@ mod tests {
                 &response.metadata.internal_error,
                 Some(HttpGatewayError::AgentError(e))
                     if matches!(e.as_ref(), AgentError::LookupPathUnknown(_))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_if_delegation_lookup_fails_with_absent_path() {
+            // The lookup of the canister ranges in the delegation of the read_state certificate
+            // fails with an absent path, which says nothing about the canister's metadata.
+            let response = request_response_with_read_state_reply(
+                1,
+                |canister_id| {
+                    TestCertifier::new(canister_id).read_state_reply_with_absent_delegation_path()
+                },
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
+
+            assert_rejected(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(HttpGatewayError::AgentError(e))
+                    if matches!(e.as_ref(), AgentError::LookupPathAbsent(path)
+                        if path.first().is_some_and(|label| label.as_bytes() == b"subnet"))
             );
         }
 

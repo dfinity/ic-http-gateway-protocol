@@ -117,6 +117,17 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// a response verified with a lower version than requested is only accepted if the certified
     /// `supported_certificate_versions` metadata of the canister is absent, or lists no higher
     /// version that is supported.
+    ///
+    /// This setting only constrains the responses that are verified: it does not require a
+    /// response to be verified. A response whose body is streamed without verification, as every
+    /// body streamed with callbacks is by default (see
+    /// [`set_max_verified_streamed_body_size`](Self::set_max_verified_streamed_body_size)), is
+    /// returned with a status code and headers that no version has verified, unless it is the
+    /// reply of an update call. A gateway that must only serve responses verified with at least
+    /// this version has to reject the responses marked with
+    /// [`streamed_with_unverified_callbacks`](crate::HttpGatewayResponseMetadata::streamed_with_unverified_callbacks)
+    /// itself. Nor is a response verified if verification is skipped (see
+    /// [`unsafe_set_skip_verification`](Self::unsafe_set_skip_verification)).
     pub fn set_min_verification_version(&mut self, min_verification_version: u8) -> &mut Self {
         self.min_verification_version = min_verification_version;
 

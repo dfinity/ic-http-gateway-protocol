@@ -1,6 +1,9 @@
 use crate::HttpGatewayResult;
 use candid::Principal;
-use ic_agent::{Agent, AgentError};
+use ic_agent::{
+    hash_tree::{Label, LookupResult},
+    Agent, AgentError,
+};
 use ic_http_certification::{HttpRequest, HttpResponse};
 use ic_response_verification::{
     types::VerificationInfo, verify_request_response_pair, ResponseVerificationError,
@@ -64,13 +67,23 @@ async fn check_no_higher_version_supported(
     canister_id: &Principal,
     version: u16,
 ) -> HttpGatewayResult<()> {
-    let supported_versions = match agent
-        .read_state_canister_metadata(*canister_id, SUPPORTED_CERTIFICATE_VERSIONS)
-        .await
-    {
-        Ok(supported_versions) => supported_versions,
-        Err(AgentError::LookupPathAbsent(_)) => return Ok(()),
-        Err(e) => return Err(e.into()),
+    let path = [
+        "canister".as_bytes(),
+        canister_id.as_slice(),
+        "metadata".as_bytes(),
+        SUPPORTED_CERTIFICATE_VERSIONS.as_bytes(),
+    ];
+    let labels = || path.map(Label::from_bytes).to_vec();
+    // The certificate is returned once it is verified, and the metadata is only looked up in it
+    // then. A failure to verify it is never taken for an absence of the metadata: checking its
+    // delegation, which the replica chooses, looks up paths that may be absent as well, before
+    // the certificate is authenticated.
+    let certificate = agent.read_state_raw(vec![labels()], *canister_id).await?;
+    let supported_versions = match certificate.tree.lookup_path(path) {
+        LookupResult::Found(supported_versions) => supported_versions,
+        LookupResult::Absent => return Ok(()),
+        LookupResult::Unknown => return Err(AgentError::LookupPathUnknown(labels()).into()),
+        LookupResult::Error => return Err(AgentError::LookupPathError(labels()).into()),
     };
 
     let downgrade_error =
@@ -79,7 +92,7 @@ async fn check_no_higher_version_supported(
             requested_version: u8::try_from(version).unwrap_or(u8::MAX),
         };
     // Metadata that cannot be parsed is taken to list a higher version.
-    let supported_versions = std::str::from_utf8(&supported_versions)
+    let supported_versions = std::str::from_utf8(supported_versions)
         .map_err(|_| downgrade_error(MAX_VERIFICATION_VERSION))?;
     for supported_version in supported_versions
         .split(',')
