@@ -1973,6 +1973,51 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_return_certified_skip_with_its_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::IM_A_TEAPOT)
+                .with_body(b"uncertified".to_vec())
+                .build();
+            certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+            response.add_header((FORGED_HEADER.0.to_string(), FORGED_HEADER.1.to_string()));
+            let reply = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+            let response =
+                process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+            // The skip is certified with version 2, the response itself is not certified.
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            assert!(!response.metadata.streamed_with_unverified_callbacks);
+            let response = response.canister_response;
+            assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
+            assert_eq!(response.headers()[FORGED_HEADER.0], FORGED_HEADER.1);
+            // A caller that requires certified responses tells it apart by this header.
+            let certificate_expression = response.headers()[CERTIFICATE_EXPRESSION_HEADER_NAME]
+                .to_str()
+                .unwrap();
+            assert!(certificate_expression.contains("no_certification"));
+        }
+
+        #[tokio::test]
+        async fn should_not_return_certificate_expression_of_skip_for_certified_response() {
+            let response = request_response(2, || pruned([0; 32]), 2).await;
+
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let headers = response.canister_response.headers();
+            assert!(headers
+                .get(CERTIFICATE_EXPRESSION_HEADER_NAME)
+                .and_then(|value| value.to_str().ok())
+                .is_none_or(|value| !value.contains("no_certification")));
+        }
+
+        #[tokio::test]
         async fn should_accept_v2_response_with_min_verification_version() {
             // The canister's metadata is not looked up for a v2 response.
             let response = request_response(2, || pruned([0; 32]), 2).await;

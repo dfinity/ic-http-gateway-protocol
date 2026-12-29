@@ -128,6 +128,14 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// [`streamed_with_unverified_callbacks`](crate::HttpGatewayResponseMetadata::streamed_with_unverified_callbacks)
     /// itself. Nor is a response verified if verification is skipped (see
     /// [`unsafe_set_skip_verification`](Self::unsafe_set_skip_verification)).
+    ///
+    /// Such a gateway also has to reject the responses for which the canister certifiably skips
+    /// verification. The skip is certified with version 2, so the response is accepted with
+    /// this setting and reported with
+    /// [`response_verification_version`](crate::HttpGatewayResponseMetadata::response_verification_version)
+    /// 2, but its status code, headers and body are not certified. It is returned as the
+    /// canister sent it, and is told apart by the `no_certification` in its
+    /// `IC-CertificateExpression` header, which is certified.
     pub fn set_min_verification_version(&mut self, min_verification_version: u8) -> &mut Self {
         self.min_verification_version = min_verification_version;
 
