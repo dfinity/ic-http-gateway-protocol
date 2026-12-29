@@ -459,6 +459,13 @@ pub async fn process_request(
         let stream_response_body_and_length =
             match is_content_range_trusted(&agent_response.headers, validation_info.as_ref()) {
                 Ok(true) => {
+                    // Further chunks are requested with the headers of the first request, so
+                    // that the canister selects the same representation for every chunk.
+                    let first_request_headers = header_fields
+                        .map(|HeaderField(name, value)| (name.into_owned(), value.into_owned()))
+                        .collect();
+                    let mut http_request = http_request;
+                    *http_request.headers_mut() = first_request_headers;
                     get_206_stream_response_body_and_total_length(
                         agent,
                         http_request,
@@ -1512,6 +1519,7 @@ mod tests {
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
+        use std::sync::{Arc, Mutex};
 
         /// How the first chunk that the replica returns is certified.
         enum Certification {
@@ -1740,6 +1748,104 @@ mod tests {
 
             assert!(response.metadata.upgraded_to_update_call);
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+
+        /// Requests, with an `accept_encoding` header, an asset of 6 bytes from a replica that
+        /// answers with 206 responses of 3 bytes that certify all their headers: the first chunk
+        /// has the ETag `first_etag`, the second one `second_etag`. Returns the response and the
+        /// queries that the replica receives.
+        async fn request_asset_with_etags(
+            first_etag: &str,
+            second_etag: &str,
+            accept_encoding: &str,
+        ) -> (HttpGatewayResponse, Arc<Mutex<Vec<Vec<u8>>>>) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::response_header_exclusions(vec![]),
+                    )
+                    .build(),
+            );
+            let chunk = |content_range: &str, etag: &str, body: Vec<u8>| {
+                let mut chunk = HttpResponse::builder()
+                    .with_status_code(StatusCode::PARTIAL_CONTENT)
+                    .with_headers(vec![
+                        ("Content-Range".to_string(), content_range.to_string()),
+                        ("ETag".to_string(), etag.to_string()),
+                    ])
+                    .with_body(body)
+                    .build();
+                certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                encode_http_response(&chunk)
+            };
+            let first_chunk = chunk("bytes 0-2/6", first_etag, vec![1, 2, 3]);
+            let second_chunk = chunk("bytes 3-5/6", second_etag, vec![4, 5, 6]);
+            let queries = Arc::new(Mutex::new(vec![]));
+            let replica = {
+                let queries = queries.clone();
+                MockReplica::new(move |query| {
+                    queries.lock().unwrap().push(query.to_vec());
+                    if query.windows(8).any(|w| w == b"bytes=3-") {
+                        second_chunk.clone()
+                    } else {
+                        first_chunk.clone()
+                    }
+                })
+            };
+
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .uri("/some_file")
+                .header("Accept-Encoding", accept_encoding)
+                .header("x-request-id", "some-request-id")
+                .body(Bytes::new())
+                .unwrap();
+            let response = process_request(&agent, request, canister_id, false, None, None).await;
+            (response, queries)
+        }
+
+        #[tokio::test]
+        async fn should_stitch_chunks_of_the_same_representation() {
+            let (response, _) = request_asset_with_etags("\"v1\"", "\"v1\"", "gzip").await;
+
+            assert_eq!(
+                response.canister_response.headers()[http_header::ETAG],
+                "\"v1\""
+            );
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunks_of_different_representations() {
+            // Two certified versions of an asset with the same length.
+            let (response, _) = request_asset_with_etags("\"v1\"", "\"v2\"", "gzip").await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let result = response.canister_response.into_body().collect().await;
+            assert_matches::assert_matches!(
+                result,
+                Err(e) if e.to_string().contains("belongs to another representation")
+            );
+        }
+
+        #[tokio::test]
+        async fn should_request_chunks_with_the_headers_of_the_first_request() {
+            let (response, queries) = request_asset_with_etags("\"v1\"", "\"v1\"", "gzip").await;
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+
+            let queries = queries.lock().unwrap();
+            let contains =
+                |query: &[u8], s: &str| query.windows(s.len()).any(|w| w == s.as_bytes());
+            assert_eq!(queries.len(), 2);
+            assert!(!contains(&queries[0], "bytes=3-"));
+            assert!(contains(&queries[1], "bytes=3-"));
+            for query in queries.iter() {
+                assert!(contains(query, "gzip, identity"));
+                assert!(!contains(query, "some-request-id"));
+            }
         }
     }
 }

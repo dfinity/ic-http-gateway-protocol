@@ -222,6 +222,38 @@ struct StreamState<'a> {
     pub skip_verification: bool,
     /// The number of calls that can still be made to fetch further chunks.
     pub remaining_calls: usize,
+    /// The representation of the asset that the first chunk belongs to (see
+    /// [get_representation]), which every further chunk must belong to as well.
+    pub representation: Vec<(String, String)>,
+}
+
+/// The headers that identify the representation of an asset that a chunk belongs to.
+const REPRESENTATION_HEADERS: [http::header::HeaderName; 4] = [
+    http::header::ETAG,
+    http::header::LAST_MODIFIED,
+    http::header::CONTENT_ENCODING,
+    http::header::CONTENT_TYPE,
+];
+
+/// Returns the representation of an asset that a chunk with `trusted_headers` belongs to: its
+/// [REPRESENTATION_HEADERS], with lowercase names, sorted, since certification does not cover
+/// the order of headers.
+///
+/// `trusted_headers` must only contain headers covered by the verification of the chunk (see
+/// [get_206_trusted_headers]), so that chunks of different versions or encodings of an asset
+/// with the same length cannot be stitched together.
+fn get_representation(trusted_headers: &[HeaderField<'static>]) -> Vec<(String, String)> {
+    let mut representation = trusted_headers
+        .iter()
+        .filter(|HeaderField(name, _)| {
+            REPRESENTATION_HEADERS
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header.as_str()))
+        })
+        .map(|HeaderField(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+        .collect::<Vec<_>>();
+    representation.sort();
+    representation
 }
 
 /// Turns the first chunk of a 206 response into a streaming body of the whole asset.
@@ -474,6 +506,7 @@ fn get_initial_stream_state<'a>(
             + 1,
         skip_verification,
         remaining_calls,
+        representation: get_representation(response_headers),
     })
 }
 
@@ -598,6 +631,17 @@ fn create_206_stream(
             if !is_content_range_trusted(&agent_response.headers, verification_info.as_ref())? {
                 return Err(AgentError::InvalidHttpResponse(format!(
                     "uncertified Content-Range header for a chunk starting at {}",
+                    stream_state.fetched_length
+                )));
+            }
+            // So must the representation of the asset that the chunk belongs to, which must be the
+            // one of the first chunk: otherwise the stitched body could mix chunks of different
+            // versions or encodings of the asset.
+            let trusted_headers =
+                get_206_trusted_headers(&agent_response.headers, verification_info.as_ref());
+            if get_representation(&trusted_headers) != stream_state.representation {
+                return Err(AgentError::InvalidHttpResponse(format!(
+                    "chunk starting at {} belongs to another representation of the asset",
                     stream_state.fetched_length
                 )));
             }
@@ -1002,6 +1046,7 @@ mod tests {
             fetched_length: 3,
             skip_verification: false,
             remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+            representation: vec![],
         };
         let frames = BodyExt::collect(create_206_body_stream(agent, stream_state, vec![1, 2, 3]))
             .await
@@ -1131,6 +1176,7 @@ mod tests {
                 fetched_length: 3,
                 skip_verification,
                 remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+                representation: vec![],
             };
             let agent = replica.agent(certifier.root_key());
             let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
