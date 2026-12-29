@@ -58,7 +58,8 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
 
 /// Whether a header of a response verified with v1, which does not certify headers, is
 /// dropped: `Cache-Control` and the targeted variants such as `CDN-Cache-Control`, and the
-/// other headers that could redirect the client or set how long caches keep the response.
+/// other headers that could redirect the client, make a proxy in front of the gateway replace
+/// the response, or set how long caches keep the response.
 fn is_v1_denied_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with(CACHE_HEADER_NAME) || V1_DENIED_HEADER_NAMES.contains(&name.as_str())
@@ -1772,6 +1773,7 @@ mod tests {
                 ("Cloudflare-CDN-Cache-Control", "max-age=31536000"),
                 ("Edge-Control", "cache-maxage=365d"),
                 ("X-Accel-Expires", "31536000"),
+                ("X-Accel-Redirect", "/internal/other"),
             ];
             let mut response = HttpResponse::builder()
                 .with_status_code(StatusCode::OK)
