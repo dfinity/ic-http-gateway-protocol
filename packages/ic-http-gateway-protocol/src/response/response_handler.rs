@@ -1114,9 +1114,12 @@ mod tests {
     mod continuation {
         use super::*;
         use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use candid::Func;
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
+        use ic_utils::interfaces::http_request::{CallbackStrategy, HttpRequestStreamingCallback};
+        use std::marker::PhantomData;
         use std::sync::atomic::Ordering;
 
         const CONTENT_RANGE: &str = "bytes 3-5/6";
@@ -1171,8 +1174,19 @@ mod tests {
             chunk: HttpResponse<'static>,
             skip_verification: bool,
         ) -> (Vec<Result<Bytes, AgentError>>, usize) {
-            let chunk = encode_http_response(&chunk);
-            let replica = MockReplica::new(move |_| chunk.clone());
+            let reply = encode_http_response(&chunk);
+            stream_continuation_reply(certifier, canister_id, reply, skip_verification).await
+        }
+
+        /// Streams the second half of a 6-byte asset, for which the replica answers with the
+        /// candid-encoded `reply`.
+        async fn stream_continuation_reply(
+            certifier: &TestCertifier,
+            canister_id: Principal,
+            reply: Vec<u8>,
+            skip_verification: bool,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            let replica = MockReplica::new(move |_| reply.clone());
 
             let stream_state = StreamState {
                 http_request: HttpRequest::get("/some_file").build(),
@@ -1336,6 +1350,50 @@ mod tests {
                 let (chunks, calls) = stream_continuation(206, certification, false).await;
 
                 assert_rejected(&chunks, "uncertified Content-Range header");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_too_large_token() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            // A streaming token of a million values that take no bytes on the wire.
+            let reply = Encode!(
+                &AgentResponse::<Vec<()>, HttpRequestStreamingCallback<Vec<()>>> {
+                    status_code: 206,
+                    headers: content_range_headers(CONTENT_RANGE),
+                    body: vec![4, 5, 6],
+                    streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                        callback: HttpRequestStreamingCallback(
+                            Func {
+                                principal: canister_id,
+                                method: "callback".to_string(),
+                            },
+                            PhantomData,
+                        ),
+                        token: vec![(); 1_000_000],
+                    })),
+                    upgrade: None,
+                }
+            )
+            .unwrap();
+            assert!(reply.len() < 200);
+
+            for skip_verification in [true, false] {
+                let (chunks, calls) = stream_continuation_reply(
+                    &certifier,
+                    canister_id,
+                    reply.clone(),
+                    skip_verification,
+                )
+                .await;
+
+                // The reply is rejected while it is decoded, not for its streaming strategy.
+                assert_matches!(&chunks[..], [Ok(first), Err(e)]
+                    if first[..] == [1, 2, 3]
+                        && format!("{e:?}").contains("Skipping cost exceeds the limit"),
+                    "{chunks:?}");
                 assert_eq!(calls, 1);
             }
         }

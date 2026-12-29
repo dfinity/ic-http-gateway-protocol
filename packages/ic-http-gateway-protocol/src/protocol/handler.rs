@@ -1651,6 +1651,111 @@ mod tests {
         }
     }
 
+    mod update_call {
+        use super::*;
+        use crate::test_utils::{
+            encode_http_response, encode_upgrade_http_response, MockReplica, TestCertifier,
+        };
+        use candid::{Decode, Deserialize};
+        use ic_agent::agent::{Envelope, EnvelopeContent};
+        use ic_utils::{
+            call::AsyncCall,
+            interfaces::http_request::{HttpRequestStreamingCallbackAny, Token},
+        };
+        use std::sync::{Arc, Mutex};
+
+        /// The argument of `http_request_update`, as a canister decodes it.
+        #[derive(CandidType, Deserialize)]
+        struct CanisterUpdateRequest {
+            method: String,
+            url: String,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        }
+
+        #[tokio::test]
+        async fn should_encode_update_request_like_the_canister_interface() {
+            const URL: &str = "/upload?name=a%20b&empty=";
+            const BODY: &[u8] = &[0, 159, 146, 150, 255, 0];
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(b"updated".to_vec())
+                .build();
+            let (upgrade_reply, update_reply) = (
+                encode_upgrade_http_response(&response),
+                encode_http_response(&response),
+            );
+            // the arguments of the update calls that the replica receives
+            let update_args = Arc::new(Mutex::new(vec![]));
+            let replica = {
+                let update_args = update_args.clone();
+                MockReplica::new(move |envelope| {
+                    let envelope: Envelope = serde_cbor::from_slice(envelope).unwrap();
+                    match envelope.content.as_ref() {
+                        EnvelopeContent::Call {
+                            method_name, arg, ..
+                        } => {
+                            assert_eq!(method_name, "http_request_update");
+                            update_args.lock().unwrap().push(arg.clone());
+                            update_reply.clone()
+                        }
+                        _ => upgrade_reply.clone(),
+                    }
+                })
+            };
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .method("POST")
+                .uri(URL)
+                .header("Accept-Encoding", "gzip")
+                .header("Content-Type", "application/octet-stream")
+                .header("x-request-id", "some-request-id")
+                .body(Bytes::from_static(BODY))
+                .unwrap();
+
+            let response = process_request(&agent, request, canister_id, false, None, None).await;
+
+            assert!(response.metadata.upgraded_to_update_call);
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let body = response.canister_response.into_body().collect().await;
+            assert_eq!(body.unwrap().to_bytes(), "updated");
+            let sent_arg = update_args.lock().unwrap().pop().unwrap();
+            let sent = Decode!(&sent_arg, CanisterUpdateRequest).unwrap();
+            assert_eq!(sent.method, "POST");
+            assert_eq!(sent.url, URL);
+            assert_eq!(sent.body, BODY);
+            let mut headers = sent.headers.clone();
+            headers.sort();
+            let expected_headers = [
+                ("accept-encoding", "gzip, identity"),
+                ("content-type", "application/octet-stream"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+            assert_eq!(headers, expected_headers);
+
+            // The interface of the canister encodes the same request with the same bytes.
+            HttpRequestCanister::create(&agent, canister_id)
+                .http_request_update_custom::<_, Token, HttpRequestStreamingCallbackAny>(
+                    &sent.method,
+                    &sent.url,
+                    sent.headers
+                        .iter()
+                        .map(|(name, value)| HeaderField(name.into(), value.into()))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    &sent.body,
+                )
+                .call_and_wait()
+                .await
+                .unwrap();
+            let mut update_args = update_args.lock().unwrap();
+            assert_eq!(update_args.len(), 1);
+            assert_eq!(update_args.pop().unwrap(), sent_arg);
+        }
+    }
+
     mod stitching {
         use super::*;
         use crate::test_utils::{
