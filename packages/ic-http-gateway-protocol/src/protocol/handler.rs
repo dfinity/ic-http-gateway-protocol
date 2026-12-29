@@ -1750,26 +1750,46 @@ mod tests {
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
         }
 
-        /// Requests, with an `accept_encoding` header, an asset of 6 bytes from a replica that
-        /// answers with 206 responses of 3 bytes that certify all their headers: the first chunk
-        /// has the ETag `first_etag`, the second one `second_etag`. Returns the response and the
-        /// queries that the replica receives.
+        /// Requests, with the Accept-Encoding header `gzip` and an `x-request-id` header, an
+        /// asset of 6 bytes from a replica that answers with 206 responses of 3 bytes that
+        /// certify all their headers: the first chunk has the ETag `first_etag`, the second one
+        /// `second_etag`. Returns the response and the queries that the replica receives.
+        ///
+        /// The first chunk only certifies its response. The second chunk also certifies the
+        /// request that it answers, which has the Accept-Encoding header
+        /// `certified_accept_encoding`, the Range header of the chunk and no `x-request-id`
+        /// header: it is only verified if these are the headers that it is verified with.
         async fn request_asset_with_etags(
             first_etag: &str,
             second_etag: &str,
-            accept_encoding: &str,
+            certified_accept_encoding: &str,
         ) -> (HttpGatewayResponse, Arc<Mutex<Vec<Vec<u8>>>>) {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
             let certifier = TestCertifier::new(canister_id);
-            let request = HttpRequest::get("/some_file").build();
-            let cel_expr = DefaultCelExpression::ResponseOnly(
+            let response_certification =
+                || DefaultResponseCertification::response_header_exclusions(vec![]);
+            let first_request = HttpRequest::get("/some_file").build();
+            let first_cel_expr = DefaultCelExpression::ResponseOnly(
                 DefaultCelBuilder::response_only_certification()
-                    .with_response_certification(
-                        DefaultResponseCertification::response_header_exclusions(vec![]),
-                    )
+                    .with_response_certification(response_certification())
                     .build(),
             );
-            let chunk = |content_range: &str, etag: &str, body: Vec<u8>| {
+            let second_request = HttpRequest::get("/some_file")
+                .with_headers(vec![
+                    (
+                        "accept-encoding".to_string(),
+                        certified_accept_encoding.to_string(),
+                    ),
+                    ("range".to_string(), "bytes=3-".to_string()),
+                ])
+                .build();
+            let second_cel_expr = DefaultCelExpression::Full(
+                DefaultCelBuilder::full_certification()
+                    .with_request_headers(vec!["accept-encoding", "range", "x-request-id"])
+                    .with_response_certification(response_certification())
+                    .build(),
+            );
+            let chunk = |request, cel_expr, content_range: &str, etag: &str, body: Vec<u8>| {
                 let mut chunk = HttpResponse::builder()
                     .with_status_code(StatusCode::PARTIAL_CONTENT)
                     .with_headers(vec![
@@ -1778,11 +1798,23 @@ mod tests {
                     ])
                     .with_body(body)
                     .build();
-                certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                certifier.certify_v2(request, &mut chunk, cel_expr);
                 encode_http_response(&chunk)
             };
-            let first_chunk = chunk("bytes 0-2/6", first_etag, vec![1, 2, 3]);
-            let second_chunk = chunk("bytes 3-5/6", second_etag, vec![4, 5, 6]);
+            let first_chunk = chunk(
+                &first_request,
+                &first_cel_expr,
+                "bytes 0-2/6",
+                first_etag,
+                vec![1, 2, 3],
+            );
+            let second_chunk = chunk(
+                &second_request,
+                &second_cel_expr,
+                "bytes 3-5/6",
+                second_etag,
+                vec![4, 5, 6],
+            );
             let queries = Arc::new(Mutex::new(vec![]));
             let replica = {
                 let queries = queries.clone();
@@ -1799,7 +1831,7 @@ mod tests {
             let agent = replica.agent(certifier.root_key());
             let request = Request::builder()
                 .uri("/some_file")
-                .header("Accept-Encoding", accept_encoding)
+                .header("Accept-Encoding", "gzip")
                 .header("x-request-id", "some-request-id")
                 .body(Bytes::new())
                 .unwrap();
@@ -1809,7 +1841,8 @@ mod tests {
 
         #[tokio::test]
         async fn should_stitch_chunks_of_the_same_representation() {
-            let (response, _) = request_asset_with_etags("\"v1\"", "\"v1\"", "gzip").await;
+            let (response, _) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", "gzip, identity").await;
 
             assert_eq!(
                 response.canister_response.headers()[http_header::ETAG],
@@ -1821,7 +1854,8 @@ mod tests {
         #[tokio::test]
         async fn should_not_stitch_chunks_of_different_representations() {
             // Two certified versions of an asset with the same length.
-            let (response, _) = request_asset_with_etags("\"v1\"", "\"v2\"", "gzip").await;
+            let (response, _) =
+                request_asset_with_etags("\"v1\"", "\"v2\"", "gzip, identity").await;
 
             assert_eq!(response.canister_response.status(), StatusCode::OK);
             let result = response.canister_response.into_body().collect().await;
@@ -1832,8 +1866,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn should_request_chunks_with_the_headers_of_the_first_request() {
-            let (response, queries) = request_asset_with_etags("\"v1\"", "\"v1\"", "gzip").await;
+        async fn should_request_and_verify_chunks_with_the_headers_of_the_first_request() {
+            // The second chunk is only verified with the headers that its query is sent with.
+            let (response, queries) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", "gzip, identity").await;
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
 
             let queries = queries.lock().unwrap();
@@ -1846,6 +1882,20 @@ mod tests {
                 assert!(contains(query, "gzip, identity"));
                 assert!(!contains(query, "some-request-id"));
             }
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunk_certified_for_other_request_headers() {
+            // The second chunk certifies the Accept-Encoding header that the gateway received,
+            // not the one that it sends its queries with.
+            let (response, _) = request_asset_with_etags("\"v1\"", "\"v1\"", "gzip").await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let result = response.canister_response.into_body().collect().await;
+            assert_matches::assert_matches!(
+                result,
+                Err(e) if e.to_string().contains("CertificateVerificationFailed")
+            );
         }
     }
 }

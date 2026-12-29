@@ -239,10 +239,22 @@ const REPRESENTATION_HEADERS: [http::header::HeaderName; 4] = [
 /// [REPRESENTATION_HEADERS], with lowercase names, sorted, since certification does not cover
 /// the order of headers.
 ///
+/// For the same reason, this fails if the chunk has more than one `Content-Encoding` header:
+/// together they would be an ordered list of codings, whose order cannot be trusted.
+///
 /// `trusted_headers` must only contain headers covered by the verification of the chunk (see
-/// [get_206_trusted_headers]), so that chunks of different versions or encodings of an asset
-/// with the same length cannot be stitched together.
-fn get_representation(trusted_headers: &[HeaderField<'static>]) -> Vec<(String, String)> {
+/// [get_206_trusted_headers]), so that chunks that certify different values for these headers
+/// cannot be stitched together.
+///
+/// Chunks are only told apart by what they certify. A strong `ETag` identifies the bytes of one
+/// version of an asset, so chunks that certify the same one belong to the same version. Without
+/// one, chunks of two versions of an asset that have the same length, and certify the same
+/// values for the other headers or none of them, can still be stitched together. An `ETag` is
+/// not required, since that would reject every asset served in chunks without one, such as
+/// those of the `ic-asset-certification` crate unless an `ETag` header is configured for them.
+fn get_representation(
+    trusted_headers: &[HeaderField<'static>],
+) -> Result<Vec<(String, String)>, AgentError> {
     let mut representation = trusted_headers
         .iter()
         .filter(|HeaderField(name, _)| {
@@ -252,8 +264,17 @@ fn get_representation(trusted_headers: &[HeaderField<'static>]) -> Vec<(String, 
         })
         .map(|HeaderField(name, value)| (name.to_ascii_lowercase(), value.to_string()))
         .collect::<Vec<_>>();
+    let content_encodings = representation
+        .iter()
+        .filter(|(name, _)| name == http::header::CONTENT_ENCODING.as_str())
+        .count();
+    if content_encodings > 1 {
+        return Err(AgentError::InvalidHttpResponse(
+            "multiple Content-Encoding headers in 206 response".to_string(),
+        ));
+    }
     representation.sort();
-    representation
+    Ok(representation)
 }
 
 /// Turns the first chunk of a 206 response into a streaming body of the whole asset.
@@ -506,7 +527,7 @@ fn get_initial_stream_state<'a>(
             + 1,
         skip_verification,
         remaining_calls,
-        representation: get_representation(response_headers),
+        representation: get_representation(response_headers)?,
     })
 }
 
@@ -639,7 +660,7 @@ fn create_206_stream(
             // versions or encodings of the asset.
             let trusted_headers =
                 get_206_trusted_headers(&agent_response.headers, verification_info.as_ref());
-            if get_representation(&trusted_headers) != stream_state.representation {
+            if get_representation(&trusted_headers)? != stream_state.representation {
                 return Err(AgentError::InvalidHttpResponse(format!(
                     "chunk starting at {} belongs to another representation of the asset",
                     stream_state.fetched_length
@@ -1055,6 +1076,70 @@ mod tests {
         assert_eq!(frames, Bytes::from_static(&[1, 2, 3]));
     }
 
+    fn headers(headers: &[(&str, &str)]) -> Vec<HeaderField<'static>> {
+        headers
+            .iter()
+            .map(|(name, value)| HeaderField(name.to_string().into(), value.to_string().into()))
+            .collect()
+    }
+
+    #[test]
+    fn should_get_representation_whatever_the_order_and_case_of_header_names() {
+        let expected = vec![
+            ("content-encoding".to_string(), "gzip, br".to_string()),
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("etag".to_string(), "\"v1\"".to_string()),
+            ("last-modified".to_string(), "some date".to_string()),
+        ];
+        let inputs = [
+            headers(&[
+                ("Content-Range", "bytes 0-2/6"),
+                ("ETag", "\"v1\""),
+                ("Last-Modified", "some date"),
+                ("Content-Encoding", "gzip, br"),
+                ("Content-Type", "text/plain"),
+                ("Cache-Control", "no-cache"),
+            ]),
+            headers(&[
+                ("content-type", "text/plain"),
+                ("CONTENT-ENCODING", "gzip, br"),
+                ("last-modified", "some date"),
+                ("etag", "\"v1\""),
+            ]),
+        ];
+        for input in inputs {
+            assert_matches!(get_representation(&input), Ok(v) if v == expected);
+        }
+        assert_matches!(get_representation(&content_range_headers("bytes 0-2/6")), Ok(v) if v.is_empty());
+    }
+
+    #[test]
+    fn should_fail_get_representation_with_multiple_content_encoding_headers() {
+        // Either order of the headers has the same certification, but another list of codings.
+        let inputs = [
+            headers(&[("Content-Encoding", "gzip"), ("content-encoding", "br")]),
+            headers(&[("content-encoding", "br"), ("Content-Encoding", "gzip")]),
+            headers(&[("Content-Encoding", "gzip"), ("Content-Encoding", "gzip")]),
+        ];
+        for input in inputs {
+            let result = get_representation(&input);
+            assert_matches!(result, Err(e) if e.to_string().contains("multiple Content-Encoding headers"));
+        }
+    }
+
+    #[test]
+    fn should_fail_get_initial_stream_state_with_multiple_content_encoding_headers() {
+        let http_request = HttpRequest::get("http://example.com/some_file").build();
+        let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+        let trusted_headers = headers(&[
+            ("Content-Range", "bytes 0-2/10"),
+            ("Content-Encoding", "gzip"),
+            ("Content-Encoding", "br"),
+        ]);
+        let result = get_initial_stream_state(http_request, canister_id, &trusted_headers, 3, true);
+        assert_matches!(result, Err(e) if e.to_string().contains("multiple Content-Encoding headers"));
+    }
+
     #[test]
     fn should_fail_get_content_range_values_with_multiple_content_range_headers() {
         let headers = vec![
@@ -1332,6 +1417,42 @@ mod tests {
                 let (chunks, calls) = stream_continuation(206, certification, false).await;
 
                 assert_rejected(&chunks, "uncertified Content-Range header");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_multiple_content_encoding_headers() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::response_header_exclusions(vec![]),
+                    )
+                    .build(),
+            );
+            let chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![
+                    ("Content-Range".to_string(), CONTENT_RANGE.to_string()),
+                    ("Content-Encoding".to_string(), "gzip".to_string()),
+                    ("Content-Encoding".to_string(), "br".to_string()),
+                ])
+                .with_body(vec![4, 5, 6])
+                .build();
+
+            for skip_verification in [true, false] {
+                let mut chunk = chunk.clone();
+                if !skip_verification {
+                    certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                }
+                let (chunks, calls) =
+                    stream_encoded_continuation(&certifier, canister_id, chunk, skip_verification)
+                        .await;
+
+                assert_rejected(&chunks, "multiple Content-Encoding headers");
                 assert_eq!(calls, 1);
             }
         }
