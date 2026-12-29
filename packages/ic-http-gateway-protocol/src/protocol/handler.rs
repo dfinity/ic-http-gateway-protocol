@@ -5,7 +5,7 @@ use crate::{
     CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
     HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult,
     StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
-    UNCERTIFIED_CONTENT_RANGE_ERROR,
+    UNCERTIFIED_CONTENT_RANGE_ERROR, V1_DENIED_HEADER_NAMES,
 };
 use candid::Principal;
 use http::header as http_header;
@@ -54,6 +54,14 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
         name.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME)
             && value.contains("no_certification")
     })
+}
+
+/// Whether a header of a response verified with v1, which does not certify headers, is
+/// dropped: `Cache-Control` and the targeted variants such as `CDN-Cache-Control`, and the
+/// other headers that could redirect the client or set how long caches keep the response.
+fn is_v1_denied_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(CACHE_HEADER_NAME) || V1_DENIED_HEADER_NAMES.contains(&name.as_str())
 }
 
 fn convert_request(request: CanisterRequest) -> HttpGatewayResult<HttpRequest<'static>> {
@@ -421,7 +429,7 @@ pub async fn process_request(
 
                 // headers are also not certified in v1, filter known dangerous headers
                 for HeaderField(name, value) in &agent_response.headers {
-                    if !name.eq_ignore_ascii_case(CACHE_HEADER_NAME) {
+                    if !is_v1_denied_header(name) {
                         response_builder = response_builder.header(name.as_ref(), value.as_ref());
                     }
                 }
@@ -1740,6 +1748,58 @@ mod tests {
 
             assert!(response.metadata.upgraded_to_update_call);
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+    }
+
+    mod v1_headers {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+
+        #[tokio::test]
+        async fn should_drop_uncertified_redirect_and_cache_headers() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let headers = [
+                ("Content-Type", "text/html"),
+                ("X-Custom", "kept"),
+                ("Cache-Control", "max-age=31536000"),
+                ("REFRESH", "0; url=https://example.com"),
+                ("Expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
+                ("Pragma", "cache"),
+                ("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                ("Surrogate-Control", "max-age=31536000"),
+                ("CDN-Cache-Control", "max-age=31536000"),
+                ("Cloudflare-CDN-Cache-Control", "max-age=31536000"),
+                ("Edge-Control", "cache-maxage=365d"),
+                ("X-Accel-Expires", "31536000"),
+            ];
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_headers(
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                )
+                .with_body(b"certified body".to_vec())
+                .build();
+            certifier.certify_v1("/", &mut response);
+            let reply = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+            let response = process_request(&agent, request, canister_id, false, None, None).await;
+
+            assert_eq!(response.metadata.response_verification_version, Some(1));
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let names: Vec<_> = response
+                .canister_response
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .collect();
+            assert_eq!(names, ["content-type", "x-custom", "ic-certificate"]);
         }
     }
 }
