@@ -64,12 +64,26 @@ const HOP_BY_HOP_HEADERS: [&str; 7] = [
 /// Makes the framing headers of `response`, whose other headers may come from the canister,
 /// agree with its body, so that an HTTP server never sends a body that its headers contradict.
 ///
-/// Hop-by-hop headers are removed. A `Content-Length` header is kept only if it is one decimal
-/// length: a known-length body gets its own length in place of it, and a streamed body fails
-/// unless it has exactly that length. A response that has no body on the wire (to a `HEAD`
-/// request, or with status 204 or 304) keeps the length it states, e.g. that of a `GET` response.
+/// Hop-by-hop headers are removed, the ones that the `Connection` header nominates included. A
+/// `Content-Length` header is kept only if it is one decimal length: a known-length body gets its
+/// own length in place of it, and a streamed body fails unless it has exactly that length. A
+/// response that has no body on the wire keeps the length it states, e.g. that of a `GET`
+/// response, if it answers a `HEAD` request or has status 304. With status 1xx or 204, it never
+/// has a `Content-Length` header, which HTTP forbids for these statuses (RFC 9110, section 8.6).
 fn frame_response(response: CanisterResponse, is_head_request: bool) -> CanisterResponse {
     let (mut parts, body) = response.into_parts();
+    // The headers that the `Connection` header nominates are hop-by-hop as well, and are removed
+    // with it (RFC 9110, section 7.6.1).
+    let nominated_headers = parts
+        .headers
+        .get_all(http_header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|name| http_header::HeaderName::from_bytes(name.trim_ascii()).ok())
+        .collect::<Vec<_>>();
+    for name in nominated_headers {
+        parts.headers.remove(name);
+    }
     for name in HOP_BY_HOP_HEADERS {
         parts.headers.remove(name);
     }
@@ -86,9 +100,10 @@ fn frame_response(response: CanisterResponse, is_head_request: bool) -> Canister
         }
         _ => None,
     };
-    let has_body = !is_head_request
-        && parts.status != StatusCode::NO_CONTENT
-        && parts.status != StatusCode::NOT_MODIFIED;
+    let forbids_content_length =
+        parts.status.is_informational() || parts.status == StatusCode::NO_CONTENT;
+    let has_body =
+        !is_head_request && !forbids_content_length && parts.status != StatusCode::NOT_MODIFIED;
 
     let body = match (body, content_length) {
         (Either::Right(body), _) if has_body => {
@@ -105,7 +120,7 @@ fn frame_response(response: CanisterResponse, is_head_request: bool) -> Canister
             Either::Left(with_exact_length(body, length))
         }
         (body, content_length) => {
-            if content_length.is_none() {
+            if content_length.is_none() || forbids_content_length {
                 parts.headers.remove(http_header::CONTENT_LENGTH);
             }
             body
@@ -2001,6 +2016,27 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_remove_headers_nominated_by_connection() {
+            let headers = [
+                ("connection", "x-hop-only"),
+                ("connection", "close , X-Other-Hop,,not a token"),
+                ("x-hop-only", "value"),
+                ("x-other-hop", "value"),
+                ("x-end-to-end", "value"),
+            ];
+            for certification in CERTIFICATIONS {
+                let response = request(Method::GET, &headers, BODY, certification).await;
+
+                let response = response.canister_response;
+                assert_eq!(response.status(), StatusCode::OK, "{certification:?}");
+                for name in ["connection", "x-hop-only", "x-other-hop"] {
+                    assert!(!response.headers().contains_key(name), "{certification:?}");
+                }
+                assert_eq!(response.headers()["x-end-to-end"], "value");
+            }
+        }
+
+        #[tokio::test]
         async fn should_keep_single_content_length_of_head_response() {
             let inputs: [(&[&str], &[&str]); 4] = [
                 (&["11"], &["11"]),
@@ -2036,6 +2072,67 @@ mod tests {
                 );
             }
             response
+        }
+
+        fn full_response(
+            status: StatusCode,
+            content_lengths: &[&str],
+            body: &'static [u8],
+        ) -> CanisterResponse {
+            let mut response = streamed_response(content_lengths, &[])
+                .map(|_| Either::Right(Full::from(Bytes::from_static(body))));
+            *response.status_mut() = status;
+            response
+        }
+
+        #[tokio::test]
+        async fn should_remove_content_length_of_response_with_status_1xx_or_204() {
+            let statuses = [
+                StatusCode::CONTINUE,
+                StatusCode::SWITCHING_PROTOCOLS,
+                StatusCode::EARLY_HINTS,
+                StatusCode::NO_CONTENT,
+            ];
+            let lengths: [&[&str]; 5] = [&["11"], &["0"], &["100"], &["abc"], &["11", "11"]];
+            for status in statuses {
+                for values in lengths {
+                    for is_head_request in [false, true] {
+                        let mut streamed = streamed_response(values, &[b"hello", b" world"]);
+                        *streamed.status_mut() = status;
+                        let responses = [
+                            full_response(status, values, BODY),
+                            full_response(status, values, b""),
+                            streamed,
+                        ];
+                        for response in responses {
+                            let response = frame_response(response, is_head_request);
+
+                            assert_eq!(response.status(), status);
+                            assert!(content_lengths(&response).is_empty(), "{status} {values:?}");
+                            // the body is left to the HTTP server, which does not send it
+                            assert!(response.into_body().collect().await.is_ok());
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn should_keep_single_content_length_of_304_response() {
+            let inputs: [(&[&str], &[&str]); 4] = [
+                (&["11"], &["11"]),
+                (&["abc"], &[]),
+                (&["11", "11"], &[]),
+                (&[], &[]),
+            ];
+            for (values, expected) in inputs {
+                let response = full_response(StatusCode::NOT_MODIFIED, values, b"");
+
+                let response = frame_response(response, false);
+
+                assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(content_lengths(&response), expected);
+            }
         }
 
         #[tokio::test]
