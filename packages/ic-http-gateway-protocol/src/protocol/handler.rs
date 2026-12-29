@@ -738,8 +738,8 @@ mod tests {
         use super::*;
         use crate::test_utils::{cbor_query_reply, certified_call_reply, TestCertifier};
         use crate::MAX_STREAMING_TOKEN_DECODING_COST;
-        use candid::{Encode, Func};
-        use ic_agent::agent::HttpService;
+        use candid::{Decode, Encode, Func};
+        use ic_agent::agent::{Envelope, EnvelopeContent, HttpService};
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
         use ic_utils::interfaces::http_request::{
             CallbackStrategy, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
@@ -828,12 +828,20 @@ mod tests {
 
             fn reply(&self, url: &str, body: &[u8]) -> Vec<u8> {
                 assert!(url.ends_with("/query"), "unexpected request to {url}");
-                let is_callback = body
-                    .windows(CALLBACK_METHOD.len())
-                    .any(|w| w == CALLBACK_METHOD.as_bytes());
+                let envelope: Envelope = serde_cbor::from_slice(body).unwrap();
+                let EnvelopeContent::Query {
+                    method_name, arg, ..
+                } = envelope.content.as_ref()
+                else {
+                    panic!("unexpected content of a request to {url}");
+                };
 
-                if is_callback {
+                if method_name == CALLBACK_METHOD {
                     let calls = self.callback_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Each callback is given the token of the reply before it: that of the
+                    // response first, then that of the callback before it.
+                    let token = Decode!(arg, String).unwrap();
+                    assert_eq!(token, (calls - 1).to_string(), "token of callback {calls}");
                     Encode!(&StreamingCallbackHttpResponse::<String> {
                         body: CHUNK.to_vec(),
                         token: (calls <= self.callbacks_with_token).then(|| {
