@@ -1,4 +1,4 @@
-use crate::protocol::validate;
+use crate::protocol::{check_certificate_expression_header, validate};
 use crate::{
     HttpGatewayResponseBody, ResponseBodyStream, ResponseBodyStreamItem, StreamingCallbackCount,
 };
@@ -593,6 +593,10 @@ fn create_206_stream(
                 return Err(AgentError::InvalidHttpResponse(
                     "unexpected StreamingStrategy".to_string(),
                 ));
+            }
+            // A chunk is checked like any other response, though its headers are not returned.
+            if !stream_state.skip_verification {
+                check_certificate_expression_header(&agent_response.headers)?;
             }
 
             if agent_response.status_code != StatusCode::PARTIAL_CONTENT.as_u16() {
@@ -1718,6 +1722,67 @@ mod tests {
 
                 assert_rejected(&chunks, "multiple Content-Encoding headers");
                 assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_ambiguous_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::certified_response_headers(vec![
+                            "content-range",
+                        ]),
+                    )
+                    .build(),
+            );
+            // a chunk that certifies its Content-Range header
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v2(&request, &mut chunk, &cel_expr);
+            // with a header that is not certified: another expression in front of the one that
+            // is verified, or a Connection header that nominates it
+            let inputs = [
+                (
+                    ("IC-CertificateExpression", "another expression"),
+                    "multiple IC-CertificateExpression headers",
+                ),
+                (
+                    ("Connection", "IC-CertificateExpression"),
+                    "nominated by the Connection header",
+                ),
+            ];
+            for ((name, value), error) in inputs {
+                let headers = [
+                    vec![(name.to_string(), value.to_string())],
+                    chunk.headers().to_vec(),
+                ]
+                .concat();
+                let chunk = HttpResponse::builder()
+                    .with_status_code(StatusCode::PARTIAL_CONTENT)
+                    .with_headers(headers)
+                    .with_body(vec![4, 5, 6])
+                    .build();
+
+                let (chunks, calls) =
+                    stream_encoded_continuation(&certifier, canister_id, chunk.clone(), false)
+                        .await;
+                assert_rejected(&chunks, error);
+                assert_eq!(calls, 1);
+
+                // nothing is checked if verification is skipped
+                let (chunks, _) =
+                    stream_encoded_continuation(&certifier, canister_id, chunk, true).await;
+                assert_stitched(&chunks);
             }
         }
 
