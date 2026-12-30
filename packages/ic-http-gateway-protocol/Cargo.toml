@@ -38,6 +38,8 @@ ic-response-verification.workspace = true
 [dev-dependencies]
 assert_matches.workspace = true
 base64.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
 ic-certification.workspace = true
 ic-verify-bls-signature.workspace = true
 serde_cbor.workspace = true

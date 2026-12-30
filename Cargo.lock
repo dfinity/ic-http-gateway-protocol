@@ -1868,6 +1868,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "ic-agent",
  "ic-certification 4.0.1",
  "ic-http-certification",
