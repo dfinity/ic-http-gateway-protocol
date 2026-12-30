@@ -74,10 +74,13 @@ const HOP_BY_HOP_HEADERS: [&str; 7] = [
 /// It keeps the length it states, e.g. that of a `GET` response, if it answers a `HEAD` request
 /// or has status 304. With status 1xx or 204, or 2xx in answer to a `CONNECT` request, it never
 /// has a `Content-Length` header, which HTTP forbids for these responses (RFC 9110, section 8.6).
+/// Nor has it one with status 205, which must not have content either (section 15.3.6).
 fn frame_response(response: CanisterResponse, method: &Method) -> CanisterResponse {
     let (mut parts, body) = response.into_parts();
     // The headers that the `Connection` header nominates are hop-by-hop as well, and are removed
-    // with it (RFC 9110, section 7.6.1).
+    // with it (RFC 9110, section 7.6.1). Only a `Connection` header of the response as it is
+    // returned counts: one that verification left out of it, as it is not certified, must not
+    // remove certified headers.
     let nominated_headers = parts
         .headers
         .get_all(http_header::CONNECTION)
@@ -106,6 +109,7 @@ fn frame_response(response: CanisterResponse, method: &Method) -> CanisterRespon
     };
     let forbids_content_length = parts.status.is_informational()
         || parts.status == StatusCode::NO_CONTENT
+        || parts.status == StatusCode::RESET_CONTENT
         || (method == Method::CONNECT && parts.status.is_success());
     let has_body = method != Method::HEAD
         && !forbids_content_length
@@ -260,6 +264,35 @@ pub async fn process_request(
     max_verified_streamed_body_size: Option<usize>,
     max_verified_streamed_body_callbacks: Option<usize>,
 ) -> HttpGatewayResponse {
+    let method = request.method().clone();
+    let response = process_request_unframed(
+        agent,
+        request,
+        canister_id,
+        skip_verification,
+        max_verified_streamed_body_size,
+        max_verified_streamed_body_callbacks,
+    )
+    .await;
+
+    // Every response is framed, the error responses included: they have no body either in
+    // answer to a `HEAD` request.
+    HttpGatewayResponse {
+        canister_response: frame_response(response.canister_response, &method),
+        metadata: response.metadata,
+    }
+}
+
+/// Returns the response to `request`, before its framing headers are made to agree with its
+/// body (see [frame_response]).
+async fn process_request_unframed(
+    agent: &Agent,
+    request: CanisterRequest,
+    canister_id: Principal,
+    skip_verification: bool,
+    max_verified_streamed_body_size: Option<usize>,
+    max_verified_streamed_body_callbacks: Option<usize>,
+) -> HttpGatewayResponse {
     let streaming_callbacks = StreamingCallbackCount::default();
 
     let http_request = match convert_request(request) {
@@ -281,7 +314,6 @@ pub async fn process_request(
         }
     };
 
-    let request_method = http_request.method().clone();
     let canister = HttpRequestCanister::create(agent, canister_id);
     let mut is_range_request = false;
     let header_fields = http_request
@@ -684,7 +716,7 @@ pub async fn process_request(
     };
 
     HttpGatewayResponse {
-        canister_response: frame_response(response, &request_method),
+        canister_response: response,
         metadata: HttpGatewayResponseMetadata {
             upgraded_to_update_call: is_update_call,
             response_verification_version,
@@ -1921,7 +1953,10 @@ mod tests {
             None,
             V1,
             V2Skip,
+            /// All the headers of the response are certified.
             V2Headers,
+            /// Only the headers with these names are certified.
+            V2SomeHeaders(&'static [&'static str]),
         }
 
         const CERTIFICATIONS: [Certification; 4] = [
@@ -1958,8 +1993,11 @@ mod tests {
                 Certification::V2Skip => {
                     certifier.certify_v2(&http_request, &mut response, &DefaultCelExpression::Skip)
                 }
-                Certification::V2Headers => {
-                    let names = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+                Certification::V2Headers | Certification::V2SomeHeaders(_) => {
+                    let names = match certification {
+                        Certification::V2SomeHeaders(names) => names.to_vec(),
+                        _ => headers.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                    };
                     let cel_expr = DefaultCelBuilder::response_only_certification()
                         .with_response_certification(
                             DefaultResponseCertification::certified_response_headers(names),
@@ -2051,6 +2089,74 @@ mod tests {
                     assert!(!response.headers().contains_key(name), "{certification:?}");
                 }
                 assert_eq!(response.headers()[http_header::CONTENT_TYPE], "text/plain");
+            }
+        }
+
+        #[tokio::test]
+        async fn should_not_remove_certified_headers_nominated_by_uncertified_connection() {
+            // Anyone can add a header that is not certified to the response of the canister.
+            let headers = [
+                ("connection", "x-hop-only, content-security-policy"),
+                ("x-hop-only", "value"),
+                ("content-security-policy", "default-src 'self'"),
+            ];
+            let certified =
+                Certification::V2SomeHeaders(&["x-hop-only", "content-security-policy"]);
+
+            let response = request(Method::GET, &headers, BODY, certified).await;
+
+            let response = response.canister_response;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key("connection"));
+            assert_eq!(response.headers()["x-hop-only"], "value");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "default-src 'self'"
+            );
+        }
+
+        #[tokio::test]
+        async fn should_remove_body_of_error_response_to_head_request() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            // a response without a certificate, which fails verification
+            let response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(BODY.to_vec())
+                .build();
+            let encoded = encode_http_response(&response);
+            // a request that cannot be converted, and one whose response cannot be verified
+            let requests = |method: Method| {
+                [
+                    Request::builder().method(method.clone()).uri("/").header(
+                        "x-not-a-string",
+                        http_header::HeaderValue::from_bytes(&[0xff]).unwrap(),
+                    ),
+                    Request::builder().method(method).uri("/"),
+                ]
+                .map(|request| request.body(Bytes::new()).unwrap())
+            };
+            let statuses = [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR];
+
+            for (method, has_body) in [(Method::GET, true), (Method::HEAD, false)] {
+                for (request, status) in requests(method).into_iter().zip(statuses) {
+                    let encoded = encoded.clone();
+                    let replica = MockReplica::new(move |_| encoded.clone());
+                    let agent = replica.agent(certifier.root_key());
+
+                    let response =
+                        process_request(&agent, request, canister_id, false, None, None).await;
+
+                    assert!(response.metadata.internal_error.is_some());
+                    let response = response.canister_response;
+                    assert_eq!(response.status(), status);
+                    assert_eq!(
+                        response.headers()[http_header::CONTENT_TYPE],
+                        "text/plain; charset=utf-8"
+                    );
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(!body.is_empty(), has_body, "{status}");
+                }
             }
         }
 
@@ -2157,12 +2263,13 @@ mod tests {
         const CONTENT_LENGTHS: [&[&str]; 5] = [&["11"], &["0"], &["100"], &["abc"], &["11", "11"]];
 
         #[tokio::test]
-        async fn should_remove_content_length_and_body_of_response_with_status_1xx_or_204() {
+        async fn should_remove_content_length_and_body_of_response_with_status_1xx_204_or_205() {
             let statuses = [
                 StatusCode::CONTINUE,
                 StatusCode::SWITCHING_PROTOCOLS,
                 StatusCode::EARLY_HINTS,
                 StatusCode::NO_CONTENT,
+                StatusCode::RESET_CONTENT,
             ];
             for status in statuses {
                 for values in CONTENT_LENGTHS {
