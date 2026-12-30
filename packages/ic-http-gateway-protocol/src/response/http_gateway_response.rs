@@ -23,6 +23,13 @@ pub struct HttpGatewayResponse {
     /// the client or set how long caches keep the response, such as `Cache-Control`, `Expires`
     /// and `Refresh`, which are dropped. A response with a 3xx or 410 status code is replaced
     /// with an error response.
+    ///
+    /// Whichever way the response is verified, and for error responses too, the headers that
+    /// frame it are made to agree with its body. Hop-by-hop headers are removed, the ones that
+    /// the `Connection` header nominates included. A `Content-Length` header is only kept if it
+    /// is a single length: a full body gets its own length in place of it, and a streamed body
+    /// fails unless it has exactly that length. A response that has no body on the wire, to a
+    /// `HEAD` request or with status 1xx, 204, 205 or 304, has an empty body.
     pub canister_response: CanisterResponse,
 
     /// Additional metadata regarding the response.
