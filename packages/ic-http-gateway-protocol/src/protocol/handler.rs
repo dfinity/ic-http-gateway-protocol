@@ -246,6 +246,52 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
     })
 }
 
+/// Whether an `Accept-Encoding` header with `values`, one for each of its lines, excludes the
+/// `identity` coding: with `identity;q=0`, or with `*;q=0` and no weight for `identity`.
+fn excludes_identity_coding<'a>(values: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // The weights of a coding, one for each time the header lists it: 1 unless its `q`
+    // parameter gives another.
+    let weights = |name: &str| {
+        values
+            .clone()
+            .flat_map(|value| value.split(','))
+            .filter_map(|encoding| {
+                let mut parts = encoding.split(';').map(str::trim);
+                parts
+                    .next()
+                    .filter(|coding| coding.eq_ignore_ascii_case(name))?;
+                let weight = parts.find_map(|parameter| {
+                    let (key, weight) = parameter.split_once('=')?;
+                    key.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| weight.trim().parse::<f32>().ok())
+                        .flatten()
+                });
+                Some(weight.unwrap_or(1.0))
+            })
+            .collect::<Vec<_>>()
+    };
+    // Any weight of 0 for the coding excludes it, even if the header lists it again.
+    let identity_weights = weights("identity");
+    if identity_weights.is_empty() {
+        weights("*").contains(&0.0)
+    } else {
+        identity_weights.contains(&0.0)
+    }
+}
+
+/// Returns the value that a line of the `Accept-Encoding` header with `value` is sent to the
+/// canister with: the `identity` coding is added to it, unless the header excludes that coding
+/// (see [excludes_identity_coding]).
+fn sent_accept_encoding(value: &str, excludes_identity: bool) -> String {
+    let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
+    if !excludes_identity && !encodings.iter().any(|s| s.eq_ignore_ascii_case("identity")) {
+        encodings.push("identity");
+    };
+
+    encodings.join(", ")
+}
+
 fn convert_request(request: CanisterRequest) -> HttpGatewayResult<HttpRequest<'static>> {
     let uri = request.uri();
     let mut url = uri.path().to_string();
@@ -320,7 +366,7 @@ async fn process_request_unframed(
 ) -> HttpGatewayResponse {
     let streaming_callbacks = StreamingCallbackCount::default();
 
-    let http_request = match convert_request(request) {
+    let mut http_request = match convert_request(request) {
         Ok(http_request) => http_request,
         Err(e) => {
             return HttpGatewayResponse {
@@ -341,27 +387,38 @@ async fn process_request_unframed(
 
     let canister = HttpRequestCanister::create(agent, canister_id);
     let mut is_range_request = false;
-    let header_fields = http_request
+    // The headers that the request is sent to the canister with. Its response is verified for
+    // the request with these headers, the one that the canister receives and can certify, and
+    // so are the further chunks of a 206 response, which are requested with them as well, so
+    // that the canister selects the same representation for every chunk.
+    let excludes_identity = excludes_identity_coding(
+        http_request
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER_NAME))
+            .map(|(_, value)| value.as_str()),
+    );
+    let sent_headers = http_request
         .headers()
         .iter()
         .filter(|(name, _)| name != "x-request-id")
         .map(|(name, value)| {
             if name.eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER_NAME) {
-                let mut encodings = value.split(',').map(|s| s.trim()).collect::<Vec<_>>();
-                if !encodings.iter().any(|s| s.eq_ignore_ascii_case("identity")) {
-                    encodings.push("identity");
-                };
-
-                let value = encodings.join(", ");
-                return HeaderField(name.into(), value.into());
+                return (name.clone(), sent_accept_encoding(value, excludes_identity));
             } else if name.eq_ignore_ascii_case(http_header::RANGE.as_ref())
                 || name.eq_ignore_ascii_case(http_header::IF_RANGE.as_ref())
             {
                 is_range_request = true;
             }
 
-            HeaderField(name.into(), value.into())
+            (name.clone(), value.clone())
         })
+        .collect::<Vec<_>>();
+    *http_request.headers_mut() = sent_headers;
+    let header_fields = http_request
+        .headers()
+        .iter()
+        .map(|(name, value)| HeaderField(name.into(), value.into()))
         .collect::<Vec<HeaderField>>()
         .into_iter();
 
@@ -831,6 +888,67 @@ mod tests {
     use bytes::Bytes;
     use http::Request;
     use ic_response_verification::MIN_VERIFICATION_VERSION;
+
+    #[test]
+    fn test_sent_accept_encoding() {
+        // the lines of an Accept-Encoding header, and the lines that are sent for them
+        let inputs: [(&[&str], &[&str]); 25] = [
+            (&["gzip"], &["gzip, identity"]),
+            (&["gzip, deflate,br"], &["gzip, deflate, br, identity"]),
+            (&["*"], &["*, identity"]),
+            (&["gzip, *;q=0.5"], &["gzip, *;q=0.5, identity"]),
+            (&["gzip;q=0"], &["gzip;q=0, identity"]),
+            (&["gzip", "br"], &["gzip, identity", "br, identity"]),
+            // the coding is listed
+            (&["gzip, identity"], &["gzip, identity"]),
+            (&["IDENTITY"], &["IDENTITY"]),
+            (
+                &["gzip, identity;q=0.5"],
+                &["gzip, identity;q=0.5, identity"],
+            ),
+            (&["gzip", "identity"], &["gzip, identity", "identity"]),
+            // the coding is excluded
+            (&["gzip, identity;q=0"], &["gzip, identity;q=0"]),
+            (&["gzip, Identity ; Q=0.000"], &["gzip, Identity ; Q=0.000"]),
+            (&["gzip, *;q=0"], &["gzip, *;q=0"]),
+            (&["gzip, * ;q=0.0"], &["gzip, * ;q=0.0"]),
+            // even if it is listed again with another weight
+            (
+                &["identity;q=0.5, identity;q=0"],
+                &["identity;q=0.5, identity;q=0"],
+            ),
+            (&["identity, identity;q=0"], &["identity, identity;q=0"]),
+            (&["*;q=0.5, gzip, *;q=0"], &["*;q=0.5, gzip, *;q=0"]),
+            // by another line of the header
+            (&["gzip", "*;q=0"], &["gzip", "*;q=0"]),
+            (
+                &["identity;q=0.5", "identity;q=0"],
+                &["identity;q=0.5", "identity;q=0"],
+            ),
+            (&["identity;q=0", "gzip, br"], &["identity;q=0", "gzip, br"]),
+            // a weight for the coding goes before the one for any other coding
+            (
+                &["*;q=0, identity;q=0.1"],
+                &["*;q=0, identity;q=0.1, identity"],
+            ),
+            (&["*;q=0, identity"], &["*;q=0, identity"]),
+            (
+                &["*;q=0", "identity;q=0.1"],
+                &["*;q=0, identity", "identity;q=0.1, identity"],
+            ),
+            (&["identity;q=0, *"], &["identity;q=0, *"]),
+            // a weight that is not a number is ignored
+            (&["gzip, *;q=none"], &["gzip, *;q=none, identity"]),
+        ];
+        for (values, expected) in inputs {
+            let excludes_identity = excludes_identity_coding(values.iter().copied());
+            let sent = values
+                .iter()
+                .map(|value| sent_accept_encoding(value, excludes_identity))
+                .collect::<Vec<_>>();
+            assert_eq!(sent, expected, "{values:?}");
+        }
+    }
 
     #[test]
     fn test_may_skip_certification() {
@@ -1789,6 +1907,7 @@ mod tests {
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
+        use std::sync::{Arc, Mutex};
 
         /// How the first chunk that the replica returns is certified.
         enum Certification {
@@ -2026,6 +2145,178 @@ mod tests {
 
             assert!(response.metadata.upgraded_to_update_call);
             assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+
+        /// Requests, with the Accept-Encoding header `gzip` and an `x-request-id` header, an
+        /// asset of 6 bytes from a replica that answers with 206 responses of 3 bytes that
+        /// certify all their headers: the first chunk has the ETag `first_etag`, the second one
+        /// `second_etag`. Returns the response and the queries that the replica receives.
+        ///
+        /// Both chunks also certify the request that they answer, which has no `x-request-id`
+        /// header: the first chunk, a request with the Accept-Encoding header
+        /// `certified_accept_encodings[0]`, the second chunk, a request with the Accept-Encoding
+        /// header `certified_accept_encodings[1]` and the Range header of the chunk. A chunk is
+        /// only verified if these are the headers that it is verified with.
+        async fn request_asset_with_etags(
+            first_etag: &str,
+            second_etag: &str,
+            certified_accept_encodings: [&str; 2],
+        ) -> (HttpGatewayResponse, Arc<Mutex<Vec<Vec<u8>>>>) {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let cel_expr = DefaultCelExpression::Full(
+                DefaultCelBuilder::full_certification()
+                    .with_request_headers(vec!["accept-encoding", "range", "x-request-id"])
+                    .with_response_certification(
+                        DefaultResponseCertification::response_header_exclusions(vec![]),
+                    )
+                    .build(),
+            );
+            let chunk =
+                |request_headers: &[(&str, &str)], content_range: &str, etag: &str, body| {
+                    let request = HttpRequest::get("/some_file")
+                        .with_headers(
+                            request_headers
+                                .iter()
+                                .map(|(name, value)| (name.to_string(), value.to_string()))
+                                .collect(),
+                        )
+                        .build();
+                    let mut chunk = HttpResponse::builder()
+                        .with_status_code(StatusCode::PARTIAL_CONTENT)
+                        .with_headers(vec![
+                            ("Content-Range".to_string(), content_range.to_string()),
+                            ("ETag".to_string(), etag.to_string()),
+                        ])
+                        .with_body(body)
+                        .build();
+                    certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                    encode_http_response(&chunk)
+                };
+            let first_chunk = chunk(
+                &[("accept-encoding", certified_accept_encodings[0])],
+                "bytes 0-2/6",
+                first_etag,
+                vec![1, 2, 3],
+            );
+            let second_chunk = chunk(
+                &[
+                    ("accept-encoding", certified_accept_encodings[1]),
+                    ("range", "bytes=3-"),
+                ],
+                "bytes 3-5/6",
+                second_etag,
+                vec![4, 5, 6],
+            );
+            let queries = Arc::new(Mutex::new(vec![]));
+            let replica = {
+                let queries = queries.clone();
+                MockReplica::new(move |query| {
+                    queries.lock().unwrap().push(query.to_vec());
+                    if query.windows(8).any(|w| w == b"bytes=3-") {
+                        second_chunk.clone()
+                    } else {
+                        first_chunk.clone()
+                    }
+                })
+            };
+
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .uri("/some_file")
+                .header("Accept-Encoding", "gzip")
+                .header("x-request-id", "some-request-id")
+                .body(Bytes::new())
+                .unwrap();
+            let response = process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
+            (response, queries)
+        }
+
+        #[tokio::test]
+        async fn should_stitch_chunks_of_the_same_representation() {
+            let (response, _) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", ["gzip, identity"; 2]).await;
+
+            assert_eq!(
+                response.canister_response.headers()[http_header::ETAG],
+                "\"v1\""
+            );
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunks_of_different_representations() {
+            // Two certified versions of an asset with the same length.
+            let (response, _) =
+                request_asset_with_etags("\"v1\"", "\"v2\"", ["gzip, identity"; 2]).await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let result = response.canister_response.into_body().collect().await;
+            assert_matches::assert_matches!(
+                result,
+                Err(e) if e.to_string().contains("belongs to another representation")
+            );
+        }
+
+        #[tokio::test]
+        async fn should_request_and_verify_chunks_with_the_headers_of_the_first_request() {
+            // The chunks are only verified with the headers that their queries are sent with.
+            let (response, queries) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", ["gzip, identity"; 2]).await;
+            assert_stitched_asset(response, &[1, 2, 3, 4, 5, 6]).await;
+
+            let queries = queries.lock().unwrap();
+            let contains =
+                |query: &[u8], s: &str| query.windows(s.len()).any(|w| w == s.as_bytes());
+            assert_eq!(queries.len(), 2);
+            assert!(!contains(&queries[0], "bytes=3-"));
+            assert!(contains(&queries[1], "bytes=3-"));
+            for query in queries.iter() {
+                assert!(contains(query, "gzip, identity"));
+                assert!(!contains(query, "some-request-id"));
+            }
+        }
+
+        #[tokio::test]
+        async fn should_not_accept_first_chunk_certified_for_other_request_headers() {
+            // The first chunk certifies the Accept-Encoding header that the gateway received,
+            // not the one that it sends its queries with.
+            let (response, queries) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", ["gzip", "gzip, identity"]).await;
+
+            assert_eq!(
+                response.canister_response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert_matches::assert_matches!(
+                response.metadata.internal_error,
+                Some(HttpGatewayError::ResponseVerificationError(_))
+            );
+            assert_eq!(queries.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn should_not_stitch_chunk_certified_for_other_request_headers() {
+            // The second chunk certifies the Accept-Encoding header that the gateway received,
+            // not the one that it sends its queries with.
+            let (response, _) =
+                request_asset_with_etags("\"v1\"", "\"v1\"", ["gzip, identity", "gzip"]).await;
+
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let result = response.canister_response.into_body().collect().await;
+            assert_matches::assert_matches!(
+                result,
+                Err(e) if e.to_string().contains("CertificateVerificationFailed")
+            );
         }
     }
 
