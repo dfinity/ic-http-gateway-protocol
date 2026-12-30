@@ -717,8 +717,10 @@ mod tests {
             index: Nat,
             sha256: Option<Vec<u8>>,
         }
+        // The body has a fixed type, so it does not count towards the quota of the token.
+        let body = vec![0xab; 3 * MAX_STREAMING_TOKEN_DECODING_COST];
         let reply = Encode!(&StreamingCallbackHttpResponse {
-            body: b"chunk".to_vec(),
+            body: body.clone(),
             token: Some(AssetToken {
                 key: format!("/{}", "a".repeat(1000)),
                 content_encoding: "gzip".to_string(),
@@ -729,7 +731,7 @@ mod tests {
         .unwrap();
 
         let (response,) = decode_reply::<(StreamingCallbackHttpResponse,)>(&reply).unwrap();
-        assert_eq!(response.body, b"chunk");
+        assert_eq!(response.body, body);
         assert!(response.token.is_some());
     }
 
