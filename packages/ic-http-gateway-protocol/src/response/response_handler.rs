@@ -1264,6 +1264,18 @@ mod tests {
             chunk: HttpResponse<'static>,
             skip_verification: bool,
         ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            stream_continuation_of(certifier, canister_id, chunk, skip_verification, vec![]).await
+        }
+
+        /// Streams the second half of a 6-byte asset, which `chunk` is the reply for, after a
+        /// first half that belongs to `representation`.
+        async fn stream_continuation_of(
+            certifier: &TestCertifier,
+            canister_id: Principal,
+            chunk: HttpResponse<'static>,
+            skip_verification: bool,
+            representation: Vec<(String, String)>,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
             let chunk = encode_http_response(&chunk);
             let replica = MockReplica::new(move |_| chunk.clone());
 
@@ -1274,7 +1286,7 @@ mod tests {
                 fetched_length: 3,
                 skip_verification,
                 remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
-                representation: vec![],
+                representation,
             };
             let agent = replica.agent(certifier.root_key());
             let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
@@ -1431,6 +1443,139 @@ mod tests {
 
                 assert_rejected(&chunks, "uncertified Content-Range header");
                 assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_only_stitch_continuation_of_the_same_representation() {
+            const DATE: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::response_header_exclusions(vec![]),
+                    )
+                    .build(),
+            );
+            type Headers = &'static [(&'static str, &'static str)];
+            let first_chunk: Headers = &[
+                ("Content-Encoding", "gzip"),
+                ("Content-Type", "text/plain"),
+                ("ETag", "\"v1\""),
+                ("Last-Modified", DATE),
+            ];
+            // the representation headers of the first chunk and of the second one, and whether
+            // they belong to the same representation
+            let inputs: [(Headers, Headers, bool); 12] = [
+                (first_chunk, first_chunk, true),
+                (
+                    first_chunk,
+                    &[
+                        ("last-modified", DATE),
+                        ("etag", "\"v1\""),
+                        ("CONTENT-TYPE", "text/plain"),
+                        ("content-encoding", "gzip"),
+                    ],
+                    true,
+                ),
+                (&[], &[], true),
+                // another encoding, type or version
+                (
+                    first_chunk,
+                    &[
+                        ("Content-Encoding", "br"),
+                        ("Content-Type", "text/plain"),
+                        ("ETag", "\"v1\""),
+                        ("Last-Modified", DATE),
+                    ],
+                    false,
+                ),
+                (
+                    first_chunk,
+                    &[
+                        ("Content-Encoding", "gzip"),
+                        ("Content-Type", "text/html"),
+                        ("ETag", "\"v1\""),
+                        ("Last-Modified", DATE),
+                    ],
+                    false,
+                ),
+                (
+                    first_chunk,
+                    &[
+                        ("Content-Encoding", "gzip"),
+                        ("Content-Type", "text/plain"),
+                        ("ETag", "\"v2\""),
+                        ("Last-Modified", DATE),
+                    ],
+                    false,
+                ),
+                (
+                    first_chunk,
+                    &[
+                        ("Content-Encoding", "gzip"),
+                        ("Content-Type", "text/plain"),
+                        ("ETag", "\"v1\""),
+                        ("Last-Modified", "Tue, 02 Jan 2024 00:00:00 GMT"),
+                    ],
+                    false,
+                ),
+                // a header that only one of the chunks has
+                (
+                    first_chunk,
+                    &[
+                        ("Content-Type", "text/plain"),
+                        ("ETag", "\"v1\""),
+                        ("Last-Modified", DATE),
+                    ],
+                    false,
+                ),
+                (first_chunk, &[], false),
+                (&[], &[("Content-Encoding", "gzip")], false),
+                (&[], &[("ETag", "\"v1\"")], false),
+                (
+                    &[("Content-Encoding", "gzip")],
+                    &[("Content-Encoding", "gzip"), ("ETag", "\"v1\"")],
+                    false,
+                ),
+            ];
+
+            for (first_headers, second_headers, is_same) in inputs {
+                let representation = get_representation(&headers(first_headers)).unwrap();
+                let chunk = HttpResponse::builder()
+                    .with_status_code(StatusCode::PARTIAL_CONTENT)
+                    .with_headers(
+                        [("Content-Range", CONTENT_RANGE)]
+                            .iter()
+                            .chain(second_headers)
+                            .map(|(name, value)| (name.to_string(), value.to_string()))
+                            .collect(),
+                    )
+                    .with_body(vec![4, 5, 6])
+                    .build();
+                for skip_verification in [true, false] {
+                    let mut chunk = chunk.clone();
+                    if !skip_verification {
+                        certifier.certify_v2(&request, &mut chunk, &cel_expr);
+                    }
+                    let (chunks, calls) = stream_continuation_of(
+                        &certifier,
+                        canister_id,
+                        chunk,
+                        skip_verification,
+                        representation.clone(),
+                    )
+                    .await;
+
+                    if is_same {
+                        assert_stitched(&chunks);
+                    } else {
+                        assert_rejected(&chunks, "belongs to another representation");
+                    }
+                    assert_eq!(calls, 1);
+                }
             }
         }
 
