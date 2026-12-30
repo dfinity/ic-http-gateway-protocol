@@ -1,4 +1,4 @@
-use crate::protocol::validate;
+use crate::protocol::{check_certificate_expression_header, validate};
 use crate::{
     HttpGatewayResponseBody, ResponseBodyStream, ResponseBodyStreamItem, StreamingCallbackCount,
 };
@@ -9,7 +9,9 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full};
 use ic_agent::{Agent, AgentError};
 use ic_http_certification::{HttpRequest, HttpResponse, StatusCode};
-use ic_response_verification::{types::VerificationInfo, MAX_VERIFICATION_VERSION};
+use ic_response_verification::{
+    types::VerificationInfo, MAX_VERIFICATION_VERSION, MIN_VERIFICATION_VERSION,
+};
 use ic_utils::interfaces::http_request::HeaderField;
 use ic_utils::{
     call::SyncCall,
@@ -238,6 +240,8 @@ struct StreamState<'a> {
     pub total_length: usize,
     pub fetched_length: usize,
     pub skip_verification: bool,
+    /// The lowest response verification version accepted for the chunks.
+    pub min_verification_version: u8,
     /// The number of calls that can still be made to fetch further chunks.
     pub remaining_calls: usize,
     /// The representation of the asset that the first chunk belongs to (see
@@ -299,6 +303,7 @@ pub(crate) async fn get_206_stream_response_body_and_total_length(
     response_headers: &Vec<HeaderField<'static>>,
     response_206_body: HttpGatewayResponseBody,
     skip_verification: bool,
+    min_verification_version: u8,
 ) -> Result<(HttpGatewayResponseBody, usize), AgentError> {
     let HttpGatewayResponseBody::Right(body) = response_206_body else {
         return Err(AgentError::InvalidHttpResponse(
@@ -312,13 +317,16 @@ pub(crate) async fn get_206_stream_response_body_and_total_length(
         .expect("missing streamed chunk body")
         .to_bytes()
         .to_vec();
-    let stream_state = get_initial_stream_state(
-        http_request,
-        canister_id,
-        response_headers,
-        streamed_body.len(),
-        skip_verification,
-    )?;
+    let stream_state = StreamState {
+        min_verification_version,
+        ..get_initial_stream_state(
+            http_request,
+            canister_id,
+            response_headers,
+            streamed_body.len(),
+            skip_verification,
+        )?
+    };
     let content_length = stream_state.total_length;
 
     let body_stream = create_206_body_stream(agent.clone(), stream_state, streamed_body);
@@ -537,6 +545,7 @@ fn get_initial_stream_state<'a>(
             .saturating_sub(range_values.range_begin)
             + 1,
         skip_verification,
+        min_verification_version: MIN_VERIFICATION_VERSION,
         remaining_calls,
         representation: get_representation(response_headers)?,
     })
@@ -604,6 +613,10 @@ fn create_206_stream(
                     "unexpected StreamingStrategy".to_string(),
                 ));
             }
+            // A chunk is checked like any other response, though its headers are not returned.
+            if !stream_state.skip_verification {
+                check_certificate_expression_header(&agent_response.headers)?;
+            }
 
             if agent_response.status_code != StatusCode::PARTIAL_CONTENT.as_u16() {
                 return Err(AgentError::InvalidHttpResponse(format!(
@@ -652,7 +665,9 @@ fn create_206_stream(
                 http_request,
                 response,
                 stream_state.skip_verification,
-            );
+                stream_state.min_verification_version,
+            )
+            .await;
 
             let verification_info = validation_result.map_err(|e| {
                 AgentError::InvalidHttpResponse(format!(
@@ -1220,6 +1235,7 @@ mod tests {
             total_length: 3,
             fetched_length: 3,
             skip_verification: false,
+            min_verification_version: MIN_VERIFICATION_VERSION,
             remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
             representation: vec![],
         };
@@ -1369,6 +1385,7 @@ mod tests {
         use super::*;
         use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
         use candid::Func;
+        use ic_certification::{labeled, leaf};
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
@@ -1468,6 +1485,7 @@ mod tests {
                 total_length: 6,
                 fetched_length: 3,
                 skip_verification,
+                min_verification_version: MIN_VERIFICATION_VERSION,
                 remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
                 representation,
             };
@@ -1675,6 +1693,98 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_reject_v1_continuation_if_canister_supports_v2() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v1("/some_file", &mut chunk);
+            let chunk = encode_http_response(&chunk);
+            let replica = MockReplica::with_read_state_reply(
+                move |_| chunk.clone(),
+                |canister_id| {
+                    TestCertifier::new(canister_id).read_state_reply(labeled(
+                        "supported_certificate_versions",
+                        leaf(b"1,2".to_vec()),
+                    ))
+                },
+            );
+
+            let stream_state = StreamState {
+                http_request: HttpRequest::get("/some_file").build(),
+                canister_id,
+                total_length: 6,
+                fetched_length: 3,
+                skip_verification: false,
+                min_verification_version: MIN_VERIFICATION_VERSION,
+                remaining_calls: MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - 1,
+                representation: vec![],
+            };
+            let agent = replica.agent(certifier.root_key());
+            let chunks = create_206_body_stream(agent, stream_state, vec![1, 2, 3])
+                .into_data_stream()
+                .collect::<Vec<_>>()
+                .await;
+
+            assert_rejected(&chunks, "lower than the minimum requested version 2");
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_continuation_below_min_verification_version() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v1("/some_file", &mut chunk);
+            let chunk = encode_http_response(&chunk);
+            // The canister has no metadata, so a v1 chunk is only rejected for its version if
+            // the minimum version of the stream is the one given for the first chunk.
+            let inputs = [
+                (MIN_VERIFICATION_VERSION, "uncertified Content-Range header"),
+                (
+                    2,
+                    "The requested verification version 1 is lower than the minimum requested \
+                    version 2",
+                ),
+            ];
+            for (min_verification_version, error) in inputs {
+                let chunk = chunk.clone();
+                let replica = MockReplica::new(move |_| chunk.clone());
+                let agent = replica.agent(certifier.root_key());
+
+                let result = get_206_stream_response_body_and_total_length(
+                    &agent,
+                    HttpRequest::get("/some_file").build(),
+                    canister_id,
+                    &content_range_headers("bytes 0-2/6"),
+                    HttpGatewayResponseBody::Right(Full::from(vec![1, 2, 3])),
+                    false,
+                    min_verification_version,
+                )
+                .await;
+
+                let Ok((HttpGatewayResponseBody::Left(body), 6)) = result else {
+                    panic!("failed to stream the first chunk of 6 bytes");
+                };
+                let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+                assert_rejected(&chunks, error);
+                assert_eq!(replica.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
         async fn should_only_stitch_continuation_of_the_same_representation() {
             const DATE: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
@@ -1840,6 +1950,67 @@ mod tests {
 
                 assert_rejected(&chunks, "multiple Content-Encoding headers");
                 assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_ambiguous_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::certified_response_headers(vec![
+                            "content-range",
+                        ]),
+                    )
+                    .build(),
+            );
+            // a chunk that certifies its Content-Range header
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![(
+                    "Content-Range".to_string(),
+                    CONTENT_RANGE.to_string(),
+                )])
+                .with_body(vec![4, 5, 6])
+                .build();
+            certifier.certify_v2(&request, &mut chunk, &cel_expr);
+            // with a header that is not certified: another expression in front of the one that
+            // is verified, or a Connection header that nominates it
+            let inputs = [
+                (
+                    ("IC-CertificateExpression", "another expression"),
+                    "multiple IC-CertificateExpression headers",
+                ),
+                (
+                    ("Connection", "IC-CertificateExpression"),
+                    "nominated by the Connection header",
+                ),
+            ];
+            for ((name, value), error) in inputs {
+                let headers = [
+                    vec![(name.to_string(), value.to_string())],
+                    chunk.headers().to_vec(),
+                ]
+                .concat();
+                let chunk = HttpResponse::builder()
+                    .with_status_code(StatusCode::PARTIAL_CONTENT)
+                    .with_headers(headers)
+                    .with_body(vec![4, 5, 6])
+                    .build();
+
+                let (chunks, calls) =
+                    stream_encoded_continuation(&certifier, canister_id, chunk.clone(), false)
+                        .await;
+                assert_rejected(&chunks, error);
+                assert_eq!(calls, 1);
+
+                // nothing is checked if verification is skipped
+                let (chunks, _) =
+                    stream_encoded_continuation(&certifier, canister_id, chunk, true).await;
+                assert_stitched(&chunks);
             }
         }
 
