@@ -2006,6 +2006,51 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_reject_certified_skip_with_another_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::IM_A_TEAPOT)
+                .with_body(b"uncertified".to_vec())
+                .build();
+            certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+            // An expression that does not skip verification, which whoever reads the first
+            // IC-CertificateExpression header of the response would take for the verified one
+            // if it is in front, since verification uses the last one.
+            let forged_expression = (
+                CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                DefaultCelBuilder::full_certification().build().to_string(),
+            );
+            let headers = response.headers().to_vec();
+            let orders = [
+                [vec![forged_expression.clone()], headers.clone()].concat(),
+                [headers, vec![forged_expression]].concat(),
+            ];
+            for headers in orders {
+                let response = HttpResponse::builder()
+                    .with_status_code(StatusCode::IM_A_TEAPOT)
+                    .with_headers(headers)
+                    .with_body(b"uncertified".to_vec())
+                    .build();
+                let reply = encode_http_response(&response);
+                let replica = MockReplica::new(move |_| reply.clone());
+                let agent = replica.agent(certifier.root_key());
+                let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+                let response =
+                    process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::AgentError(e))
+                        if e.to_string().contains("multiple IC-CertificateExpression headers")
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn should_not_return_certificate_expression_of_skip_for_certified_response() {
             let response = request_response(2, || pruned([0; 32]), 2).await;
 

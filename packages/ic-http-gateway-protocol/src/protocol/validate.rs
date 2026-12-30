@@ -4,7 +4,7 @@ use ic_agent::{
     hash_tree::{Label, LookupResult},
     Agent, AgentError,
 };
-use ic_http_certification::{HttpRequest, HttpResponse};
+use ic_http_certification::{HttpRequest, HttpResponse, CERTIFICATE_EXPRESSION_HEADER_NAME};
 use ic_response_verification::{
     types::VerificationInfo, verify_request_response_pair, ResponseVerificationError,
     MAX_VERIFICATION_VERSION,
@@ -22,6 +22,15 @@ const SUPPORTED_CERTIFICATE_VERSIONS: &str = "supported_certificate_versions";
 /// Responses are requested with [MAX_VERIFICATION_VERSION], but the version that is used is the
 /// one the response claims, so a response verified with a lower version is only accepted if the
 /// certified metadata of the canister shows that it does not support a higher one.
+///
+/// The certificate of the metadata only has to be as recent as the agent requires certificates to
+/// be, like the certificate of the response. Until the certificates from before a canister starts
+/// to support a higher version have expired, a replica can still answer with a response and the
+/// metadata from before, as it can with any state that is that recent.
+///
+/// A response with more than one `IC-CertificateExpression` header is rejected: verification
+/// uses the last one, so a header in front of it could pass off a response for which the canister
+/// certifiably skips verification as a certified one to whoever reads the first one.
 pub async fn validate(
     agent: &Agent,
     canister_id: &Principal,
@@ -35,6 +44,18 @@ pub async fn validate(
         // Canisters don't have to provide certified variables
         // This should change in the future, grandfathering in current implementations
         return Ok(None);
+    }
+
+    let certificate_expressions = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME))
+        .count();
+    if certificate_expressions > 1 {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "multiple {CERTIFICATE_EXPRESSION_HEADER_NAME} headers in response"
+        ))
+        .into());
     }
 
     let ic_public_key = agent.read_root_key();
