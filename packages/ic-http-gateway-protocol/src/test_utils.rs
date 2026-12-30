@@ -7,7 +7,7 @@ use ic_agent::{
     agent::{Envelope, HttpService},
     to_request_id, Agent, AgentError, TransportCallResponse,
 };
-use ic_certification::{fork, labeled, leaf, Certificate, HashTree};
+use ic_certification::{empty, fork, labeled, leaf, Certificate, Delegation, HashTree};
 use ic_http_certification::{
     utils::add_v2_certificate_header, DefaultCelExpression, HttpCertification,
     HttpCertificationPath, HttpCertificationTree, HttpCertificationTreeEntry, HttpRequest,
@@ -76,9 +76,59 @@ impl TestCertifier {
         ))
     }
 
+    /// Returns the CBOR-encoded response of the `read_state` endpoint with a certificate of
+    /// `metadata` as the canister's metadata tree, for the current time.
+    pub(crate) fn read_state_reply(&self, metadata: HashTree) -> Vec<u8> {
+        self.read_state_reply_with_delegation(metadata, None)
+    }
+
+    /// Returns the CBOR-encoded response of the `read_state` endpoint with a certificate that
+    /// states that the canister has no metadata, but cannot be authenticated: its delegation, a
+    /// certificate signed with the root key, proves that the subnet that it names has no
+    /// canister ranges, so verifying the certificate fails with an absent path.
+    pub(crate) fn read_state_reply_with_absent_delegation_path(&self) -> Vec<u8> {
+        let delegation = Delegation {
+            subnet_id: vec![5, 6, 7, 8],
+            certificate: self.certificate_of(labeled("subnet", empty())),
+        };
+        self.read_state_reply_with_delegation(empty(), Some(delegation))
+    }
+
+    fn read_state_reply_with_delegation(
+        &self,
+        metadata: HashTree,
+        delegation: Option<Delegation>,
+    ) -> Vec<u8> {
+        let certificate = self.certificate_with_delegation(
+            labeled(
+                "canister",
+                labeled(self.canister_id.as_slice(), labeled("metadata", metadata)),
+            ),
+            delegation,
+        );
+        serde_cbor::to_vec(&serde_cbor::Value::Map(
+            [(
+                serde_cbor::Value::Text("certificate".to_string()),
+                serde_cbor::Value::Bytes(certificate),
+            )]
+            .into(),
+        ))
+        .unwrap()
+    }
+
     /// Returns a CBOR-encoded certificate of `tree`, whose labels must sort before "time",
     /// for the current time.
     fn certificate_of(&self, tree: HashTree) -> Vec<u8> {
+        self.certificate_with_delegation(tree, None)
+    }
+
+    /// Like [Self::certificate_of], with `delegation` as the delegation of the certificate,
+    /// which is signed with the root key whatever the delegation.
+    fn certificate_with_delegation(
+        &self,
+        tree: HashTree,
+        delegation: Option<Delegation>,
+    ) -> Vec<u8> {
         let mut time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -100,7 +150,7 @@ impl TestCertifier {
         serde_cbor::to_vec(&Certificate {
             tree,
             signature,
-            delegation: None,
+            delegation,
         })
         .unwrap()
     }
@@ -185,19 +235,52 @@ fn encode_http_response_with_upgrade(response: &HttpResponse, upgrade: Option<bo
 }
 
 type Reply = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+type ReadStateReply = Box<dyn Fn(Principal) -> Vec<u8> + Send + Sync>;
+
+/// Returns the CBOR-encoded response of the `read_state` endpoint for a request to `url`, made
+/// for the canister in it, with `read_state_reply`.
+pub(crate) fn read_state_reply_for(
+    url: &str,
+    read_state_reply: impl Fn(Principal) -> Vec<u8>,
+) -> Vec<u8> {
+    let canister_id = url
+        .rsplit('/')
+        .nth(1)
+        .and_then(|id| Principal::from_text(id).ok())
+        .unwrap_or_else(|| panic!("unexpected read_state request to {url}"));
+    read_state_reply(canister_id)
+}
+
+/// Answers `read_state` requests for the canister with a certificate, signed with the root key
+/// of [TestCertifier], stating that the canister has no metadata.
+pub(crate) fn no_metadata_read_state_reply(canister_id: Principal) -> Vec<u8> {
+    TestCertifier::new(canister_id).read_state_reply(empty())
+}
 
 /// A replica that answers every query, without signing it, with the candid-encoded reply that
 /// `reply` returns for the CBOR-encoded query. It answers every update call the same way, with a
-/// certificate signed with the root key of [TestCertifier].
+/// certificate signed with the root key of [TestCertifier], and every `read_state` request with
+/// `read_state_reply` (by default, a certificate stating that the canister has no metadata).
 pub(crate) struct MockReplica {
     reply: Reply,
+    read_state_reply: ReadStateReply,
     pub(crate) calls: AtomicUsize,
 }
 
 impl MockReplica {
     pub(crate) fn new(reply: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_read_state_reply(reply, no_metadata_read_state_reply)
+    }
+
+    /// Like [Self::new], but answers `read_state` requests for a canister with the CBOR-encoded
+    /// response that `read_state_reply` returns for it.
+    pub(crate) fn with_read_state_reply(
+        reply: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+        read_state_reply: impl Fn(Principal) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             reply: Box::new(reply),
+            read_state_reply: Box::new(read_state_reply),
             calls: AtomicUsize::new(0),
         })
     }
@@ -264,6 +347,10 @@ impl HttpService for MockReplica {
     {
         Box::pin(async move {
             let request = req()?;
+            if request.uri().path().ends_with("/read_state") {
+                let reply = read_state_reply_for(request.uri().path(), &self.read_state_reply);
+                return Ok(http::Response::new(Bytes::from(reply)));
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             let reply = (self.reply)(request.body());
             if request.uri().path().ends_with("/call") {

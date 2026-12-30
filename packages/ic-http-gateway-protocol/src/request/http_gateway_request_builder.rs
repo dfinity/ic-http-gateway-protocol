@@ -3,6 +3,7 @@ use bytes::Bytes;
 use candid::Principal;
 use http::Request;
 use ic_agent::Agent;
+use ic_response_verification::MIN_VERIFICATION_VERSION;
 
 pub struct HttpGatewayRequestArgs {
     /// The request to make to the canister.
@@ -24,6 +25,7 @@ pub struct HttpGatewayRequestBuilder<'a> {
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
     max_verified_streamed_body_callbacks: Option<usize>,
+    min_verification_version: u8,
 }
 
 impl<'a> HttpGatewayRequestBuilder<'a> {
@@ -33,6 +35,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             skip_verification: false,
             max_verified_streamed_body_size: None,
             max_verified_streamed_body_callbacks: None,
+            min_verification_version: MIN_VERIFICATION_VERSION,
         }
     }
 
@@ -106,6 +109,43 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
         self
     }
 
+    /// Sets the lowest response verification version with which a response is accepted
+    /// (1 by default).
+    ///
+    /// Responses are requested with the highest version that is supported. A response verified
+    /// with a version below this one is rejected with an error response. Whatever this setting,
+    /// a response verified with a lower version than requested is only accepted if the certified
+    /// `supported_certificate_versions` metadata of the canister is absent, or lists no higher
+    /// version that is supported. A canister that can be verified with a higher version without
+    /// listing it there is not protected by this check: set the lowest accepted version here to
+    /// refuse lower ones whatever the metadata.
+    ///
+    /// This setting only constrains the responses that are verified: it does not require a
+    /// response to be verified. A response whose body is streamed without verification, as every
+    /// body streamed with callbacks is by default (see
+    /// [`set_max_verified_streamed_body_size`](Self::set_max_verified_streamed_body_size)), is
+    /// returned with a status code and headers that no version has verified, unless it is the
+    /// reply of an update call. A gateway that must only serve responses verified with at least
+    /// this version has to reject the responses marked with
+    /// [`streamed_with_unverified_callbacks`](crate::HttpGatewayResponseMetadata::streamed_with_unverified_callbacks)
+    /// itself. Nor is a response verified if verification is skipped (see
+    /// [`unsafe_set_skip_verification`](Self::unsafe_set_skip_verification)).
+    ///
+    /// Such a gateway also has to reject the responses for which the canister certifiably skips
+    /// verification. The skip is certified with version 2, so the response is accepted with
+    /// this setting and reported with
+    /// [`response_verification_version`](crate::HttpGatewayResponseMetadata::response_verification_version)
+    /// 2, but its status code, headers and body are not certified. It is returned as the
+    /// canister sent it, and is told apart by the `no_certification` in its
+    /// `IC-CertificateExpression` header, which is certified. A response with more than one such
+    /// header, or whose `Connection` header would have it removed, is rejected, so the response
+    /// is returned with the one that was verified.
+    pub fn set_min_verification_version(&mut self, min_verification_version: u8) -> &mut Self {
+        self.min_verification_version = min_verification_version;
+
+        self
+    }
+
     pub async fn send(self) -> HttpGatewayResponse {
         process_request(
             self.args.agent,
@@ -114,6 +154,7 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
             self.skip_verification,
             self.max_verified_streamed_body_size,
             self.max_verified_streamed_body_callbacks,
+            self.min_verification_version,
         )
         .await
     }

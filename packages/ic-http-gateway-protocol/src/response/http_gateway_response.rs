@@ -43,6 +43,10 @@ pub struct HttpGatewayResponseMetadata {
     /// original query call is upgraded to an update call, or the body is streamed with
     /// unverified callbacks (see [`Self::streamed_with_unverified_callbacks`]),
     /// this field will be `None`.
+    ///
+    /// It is 2 for a response for which the canister certifiably skips verification, though
+    /// only the skip is certified, not the status code, headers and body of the response. Such
+    /// a response has `no_certification` in its `IC-CertificateExpression` header.
     pub response_verification_version: Option<u16>,
 
     /// Whether the body is streamed with callbacks (the legacy streaming strategy) that are not

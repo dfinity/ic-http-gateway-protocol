@@ -1,4 +1,4 @@
-use super::validate;
+use super::{check_certificate_expression_header, validate};
 use crate::{
     get_206_stream_response_body_and_total_length, get_206_trusted_headers,
     get_body_and_streaming_body_with_callback_limit, is_content_range_trusted, AgentResponseAny,
@@ -340,6 +340,7 @@ pub async fn process_request(
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
     max_verified_streamed_body_callbacks: Option<usize>,
+    min_verification_version: u8,
 ) -> HttpGatewayResponse {
     let method = request.method().clone();
     let response = process_request_unframed(
@@ -349,6 +350,7 @@ pub async fn process_request(
         skip_verification,
         max_verified_streamed_body_size,
         max_verified_streamed_body_callbacks,
+        min_verification_version,
     )
     .await;
 
@@ -369,6 +371,7 @@ async fn process_request_unframed(
     skip_verification: bool,
     max_verified_streamed_body_size: Option<usize>,
     max_verified_streamed_body_callbacks: Option<usize>,
+    min_verification_version: u8,
 ) -> HttpGatewayResponse {
     let streaming_callbacks = StreamingCallbackCount::default();
 
@@ -486,6 +489,26 @@ async fn process_request_unframed(
         agent_response
     };
 
+    // The `IC-CertificateExpression` header that is returned with the response must be the one
+    // that it is verified with, whichever way its body is served.
+    if !skip_verification {
+        if let Err(e) = check_certificate_expression_header(&agent_response.headers) {
+            return HttpGatewayResponse {
+                canister_response: create_err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Response verification failed: {}", e),
+                ),
+                metadata: HttpGatewayResponseMetadata {
+                    upgraded_to_update_call: is_update_call,
+                    response_verification_version: None,
+                    streamed_with_unverified_callbacks: false,
+                    streaming_callbacks: streaming_callbacks.clone(),
+                    internal_error: Some(e.into()),
+                },
+            };
+        }
+    }
+
     // Only the update call reply itself is certified. Streaming callbacks are fetched with
     // uncertified query calls, so they can never be verified. The body of such a response is
     // therefore never collected, but streamed like any other streamed body that is not verified.
@@ -602,7 +625,9 @@ async fn process_request_unframed(
             http_request.clone(),
             response,
             skip_verification,
-        );
+            min_verification_version,
+        )
+        .await;
 
         match (&response_body, validation_result) {
             (Either::Right(_), Ok(validation_info)) => validation_info,
@@ -754,6 +779,7 @@ async fn process_request_unframed(
                         &get_206_trusted_headers(&agent_response.headers, validation_info.as_ref()),
                         response_body,
                         skip_verification,
+                        min_verification_version,
                     )
                     .await
                 }
@@ -894,6 +920,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use http::Request;
+    use ic_response_verification::MIN_VERIFICATION_VERSION;
 
     #[test]
     fn test_sent_accept_encoding() {
@@ -1036,8 +1063,16 @@ mod tests {
             .with_url("http://localhost")
             .build()
             .unwrap();
-        let response =
-            process_request(&agent, request, Principal::anonymous(), false, None, None).await;
+        let response = process_request(
+            &agent,
+            request,
+            Principal::anonymous(),
+            false,
+            None,
+            None,
+            MIN_VERIFICATION_VERSION,
+        )
+        .await;
         assert_eq!(response.canister_response.status(), StatusCode::BAD_REQUEST);
         let body = response
             .canister_response
@@ -1099,7 +1134,10 @@ mod tests {
 
     mod streaming {
         use super::*;
-        use crate::test_utils::{cbor_query_reply, certified_call_reply, TestCertifier};
+        use crate::test_utils::{
+            cbor_query_reply, certified_call_reply, no_metadata_read_state_reply,
+            read_state_reply_for, TestCertifier,
+        };
         use candid::{Encode, Func};
         use ic_agent::agent::HttpService;
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
@@ -1213,6 +1251,13 @@ mod tests {
             {
                 Box::pin(async move {
                     let request = req()?;
+                    if request.uri().path().ends_with("/read_state") {
+                        let reply = read_state_reply_for(
+                            request.uri().path(),
+                            no_metadata_read_state_reply,
+                        );
+                        return Ok(http::Response::new(Bytes::from(reply)));
+                    }
                     if request.uri().path().ends_with("/call") {
                         let reply = self.update_reply(request.body());
                         return Ok(http::Response::new(Bytes::from(reply)));
@@ -1318,6 +1363,7 @@ mod tests {
                 skip_verification,
                 max_verified_streamed_body_size,
                 max_verified_streamed_body_callbacks,
+                MIN_VERIFICATION_VERSION,
             )
             .await
         }
@@ -1724,6 +1770,61 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_reject_streamed_response_with_ambiguous_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let root_key = TestCertifier::new(canister_id).root_key();
+            let expression = |value: &str| {
+                (
+                    CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                    value.to_string(),
+                )
+            };
+            // several headers, or one that the response would be returned without
+            let ambiguous_headers = [
+                vec![expression("first"), expression("second")],
+                vec![
+                    expression("only"),
+                    (
+                        "Connection".to_string(),
+                        "close, ic-certificateexpression".to_string(),
+                    ),
+                ],
+            ];
+            for headers in ambiguous_headers {
+                // the response to the query, and the reply of an update call
+                for upgrade in [false, true] {
+                    let new_replica = || {
+                        Arc::new(MockReplica {
+                            callback_principal: canister_id,
+                            callbacks_with_token: 2,
+                            callback_calls: AtomicUsize::new(0),
+                            status_code: 200,
+                            headers: headers.clone(),
+                            streaming: true,
+                            upgrade,
+                            update_calls: AtomicUsize::new(0),
+                        })
+                    };
+
+                    let replica = new_replica();
+                    let response =
+                        send_request(&replica, canister_id, Some(root_key.clone()), false, None)
+                            .await;
+                    assert_rejected(&response);
+                    assert_eq!(response.metadata.upgraded_to_update_call, upgrade);
+                    assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+
+                    // nothing is checked if verification is skipped
+                    let replica = new_replica();
+                    let response =
+                        send_request(&replica, canister_id, Some(root_key.clone()), true, None)
+                            .await;
+                    assert_streamed_unverified(&response, StatusCode::OK);
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn should_stream_unverified_body_if_verification_is_skipped() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
 
@@ -1977,7 +2078,16 @@ mod tests {
                 .uri("/some_file")
                 .body(Bytes::new())
                 .unwrap();
-            process_request(&agent, request, canister_id, skip_verification, None, None).await
+            process_request(
+                &agent,
+                request,
+                canister_id,
+                skip_verification,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await
         }
 
         #[tokio::test]
@@ -2206,7 +2316,16 @@ mod tests {
                 .header("x-request-id", "some-request-id")
                 .body(Bytes::new())
                 .unwrap();
-            let response = process_request(&agent, request, canister_id, false, None, None).await;
+            let response = process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
             (response, queries)
         }
 
@@ -2289,6 +2408,351 @@ mod tests {
         }
     }
 
+    mod downgrade {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use ic_certification::{empty, labeled, leaf, pruned, HashTree};
+        use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
+        use ic_response_verification::ResponseVerificationError;
+
+        const FORGED_HEADER: (&str, &str) = ("Set-Cookie", "session=forged");
+
+        /// Requests a response from a replica that answers with a valid response verification
+        /// `version` proof of the body, and a forged status code and header, while the
+        /// canister's metadata is `metadata`.
+        async fn request_response(
+            version: u16,
+            metadata: impl Fn() -> HashTree + Send + Sync + 'static,
+            min_verification_version: u8,
+        ) -> HttpGatewayResponse {
+            request_response_with_read_state_reply(
+                version,
+                move |canister_id| TestCertifier::new(canister_id).read_state_reply(metadata()),
+                min_verification_version,
+            )
+            .await
+        }
+
+        /// Like [request_response], while the replica answers `read_state` requests for a
+        /// canister with `read_state_reply`.
+        async fn request_response_with_read_state_reply(
+            version: u16,
+            read_state_reply: impl Fn(Principal) -> Vec<u8> + Send + Sync + 'static,
+            min_verification_version: u8,
+        ) -> HttpGatewayResponse {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            // A v1 proof covers neither the status code nor the headers.
+            let status_code = if version == 1 {
+                StatusCode::IM_A_TEAPOT
+            } else {
+                StatusCode::OK
+            };
+            let mut response = HttpResponse::builder()
+                .with_status_code(status_code)
+                .with_body(b"certified".to_vec())
+                .build();
+            if version == 1 {
+                certifier.certify_v1("/", &mut response);
+            } else {
+                let cel_expr = DefaultCelBuilder::full_certification().build();
+                certifier.certify_v2(
+                    &request,
+                    &mut response,
+                    &DefaultCelExpression::Full(cel_expr),
+                );
+            }
+            response.add_header((FORGED_HEADER.0.to_string(), FORGED_HEADER.1.to_string()));
+            let reply = encode_http_response(&response);
+            let replica =
+                MockReplica::with_read_state_reply(move |_| reply.clone(), read_state_reply);
+
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+            process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                min_verification_version,
+            )
+            .await
+        }
+
+        fn supported_versions(versions: &'static str) -> impl Fn() -> HashTree + Send + Sync {
+            move || {
+                labeled(
+                    "supported_certificate_versions",
+                    leaf(versions.as_bytes().to_vec()),
+                )
+            }
+        }
+
+        /// Asserts that the response is an error response that carries none of the received
+        /// status code and headers.
+        fn assert_rejected(response: &HttpGatewayResponse) {
+            assert_eq!(
+                response.canister_response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert!(response
+                .canister_response
+                .headers()
+                .get(FORGED_HEADER.0)
+                .is_none());
+            assert_eq!(response.metadata.response_verification_version, None);
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_if_canister_supports_v2() {
+            for versions in ["1,2", "2", " 1 , 2 ", "1,2,3"] {
+                let response =
+                    request_response(1, supported_versions(versions), MIN_VERIFICATION_VERSION)
+                        .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::ResponseVerificationError(
+                        ResponseVerificationError::RequestedVerificationVersionMismatch {
+                            min_requested_verification_version: 2,
+                            requested_version: 1,
+                        }
+                    )),
+                    "{versions}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_if_supported_versions_cannot_be_parsed() {
+            for versions in ["1,v2", "1;2"] {
+                let response =
+                    request_response(1, supported_versions(versions), MIN_VERIFICATION_VERSION)
+                        .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::ResponseVerificationError(
+                        ResponseVerificationError::RequestedVerificationVersionMismatch { .. }
+                    )),
+                    "{versions}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_if_metadata_lookup_fails() {
+            // the metadata is neither proven to be present nor absent
+            let response = request_response(1, || pruned([0; 32]), MIN_VERIFICATION_VERSION).await;
+
+            assert_rejected(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(HttpGatewayError::AgentError(e))
+                    if matches!(e.as_ref(), AgentError::LookupPathUnknown(_))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_if_delegation_lookup_fails_with_absent_path() {
+            // The lookup of the canister ranges in the delegation of the read_state certificate
+            // fails with an absent path, which says nothing about the canister's metadata.
+            let response = request_response_with_read_state_reply(
+                1,
+                |canister_id| {
+                    TestCertifier::new(canister_id).read_state_reply_with_absent_delegation_path()
+                },
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
+
+            assert_rejected(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(HttpGatewayError::AgentError(e))
+                    if matches!(e.as_ref(), AgentError::LookupPathAbsent(path)
+                        if path.first().is_some_and(|label| label.as_bytes() == b"subnet"))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_accept_v1_response_if_canister_does_not_support_v2() {
+            let metadata: [Box<dyn Fn() -> HashTree + Send + Sync>; 3] = [
+                Box::new(empty),
+                Box::new(supported_versions("1")),
+                Box::new(supported_versions("")),
+            ];
+            for metadata in metadata {
+                let response = request_response(1, metadata, MIN_VERIFICATION_VERSION).await;
+
+                assert!(response.metadata.internal_error.is_none());
+                assert_eq!(response.metadata.response_verification_version, Some(1));
+                assert_eq!(response.canister_response.status(), StatusCode::IM_A_TEAPOT);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_v1_response_below_min_verification_version() {
+            let response = request_response(1, empty, 2).await;
+
+            assert_rejected(&response);
+            assert_matches::assert_matches!(
+                &response.metadata.internal_error,
+                Some(HttpGatewayError::ResponseVerificationError(
+                    ResponseVerificationError::RequestedVerificationVersionMismatch {
+                        min_requested_verification_version: 2,
+                        requested_version: 1,
+                    }
+                ))
+            );
+        }
+
+        #[tokio::test]
+        async fn should_return_certified_skip_with_its_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::IM_A_TEAPOT)
+                .with_body(b"uncertified".to_vec())
+                .build();
+            certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+            response.add_header((FORGED_HEADER.0.to_string(), FORGED_HEADER.1.to_string()));
+            let reply = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+            let response =
+                process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+            // The skip is certified with version 2, the response itself is not certified.
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            assert!(!response.metadata.streamed_with_unverified_callbacks);
+            let response = response.canister_response;
+            assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
+            assert_eq!(response.headers()[FORGED_HEADER.0], FORGED_HEADER.1);
+            // A caller that requires certified responses tells it apart by this header.
+            let certificate_expression = response.headers()[CERTIFICATE_EXPRESSION_HEADER_NAME]
+                .to_str()
+                .unwrap();
+            assert!(certificate_expression.contains("no_certification"));
+        }
+
+        #[tokio::test]
+        async fn should_reject_certified_skip_with_another_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::IM_A_TEAPOT)
+                .with_body(b"uncertified".to_vec())
+                .build();
+            certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+            // An expression that does not skip verification, which whoever reads the first
+            // IC-CertificateExpression header of the response would take for the verified one
+            // if it is in front, since verification uses the last one.
+            let forged_expression = (
+                CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                DefaultCelBuilder::full_certification().build().to_string(),
+            );
+            let headers = response.headers().to_vec();
+            let orders = [
+                [vec![forged_expression.clone()], headers.clone()].concat(),
+                [headers, vec![forged_expression]].concat(),
+            ];
+            for headers in orders {
+                let response = HttpResponse::builder()
+                    .with_status_code(StatusCode::IM_A_TEAPOT)
+                    .with_headers(headers)
+                    .with_body(b"uncertified".to_vec())
+                    .build();
+                let reply = encode_http_response(&response);
+                let replica = MockReplica::new(move |_| reply.clone());
+                let agent = replica.agent(certifier.root_key());
+                let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+                let response =
+                    process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::AgentError(e))
+                        if e.to_string().contains("multiple IC-CertificateExpression headers")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_certified_skip_whose_certificate_expression_is_nominated() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            for connection in [
+                "IC-CertificateExpression",
+                "close , ic-certificateexpression",
+            ] {
+                let mut response = HttpResponse::builder()
+                    .with_status_code(StatusCode::IM_A_TEAPOT)
+                    .with_body(b"uncertified".to_vec())
+                    .build();
+                certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+                // The response would be returned without the header that tells that
+                // verification is skipped for it.
+                response.add_header(("Connection".to_string(), connection.to_string()));
+                let reply = encode_http_response(&response);
+                let replica = MockReplica::new(move |_| reply.clone());
+                let agent = replica.agent(certifier.root_key());
+                let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+                let response =
+                    process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::AgentError(e))
+                        if e.to_string().contains("nominated by the Connection header")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_not_return_certificate_expression_of_skip_for_certified_response() {
+            let response = request_response(2, || pruned([0; 32]), 2).await;
+
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let headers = response.canister_response.headers();
+            assert!(headers
+                .get(CERTIFICATE_EXPRESSION_HEADER_NAME)
+                .and_then(|value| value.to_str().ok())
+                .is_none_or(|value| !value.contains("no_certification")));
+        }
+
+        #[tokio::test]
+        async fn should_accept_v2_response_with_min_verification_version() {
+            // The canister's metadata is not looked up for a v2 response.
+            let response = request_response(2, || pruned([0; 32]), 2).await;
+
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            // only certified headers are served
+            assert!(response
+                .canister_response
+                .headers()
+                .get(FORGED_HEADER.0)
+                .is_none());
+        }
+    }
+
     mod v1_headers {
         use super::*;
         use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
@@ -2317,7 +2781,16 @@ mod tests {
             let agent = replica.agent(certifier.root_key());
             let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
 
-            process_request(&agent, request, canister_id, false, None, None).await
+            process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await
         }
 
         #[tokio::test]
@@ -2461,7 +2934,16 @@ mod tests {
                 .body(Bytes::new())
                 .unwrap();
             let skip_verification = matches!(certification, Certification::None);
-            process_request(&agent, request, canister_id, skip_verification, None, None).await
+            process_request(
+                &agent,
+                request,
+                canister_id,
+                skip_verification,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await
         }
 
         fn content_lengths(response: &CanisterResponse) -> Vec<&str> {
@@ -2586,8 +3068,16 @@ mod tests {
                     let replica = MockReplica::new(move |_| encoded.clone());
                     let agent = replica.agent(certifier.root_key());
 
-                    let response =
-                        process_request(&agent, request, canister_id, false, None, None).await;
+                    let response = process_request(
+                        &agent,
+                        request,
+                        canister_id,
+                        false,
+                        None,
+                        None,
+                        MIN_VERIFICATION_VERSION,
+                    )
+                    .await;
 
                     assert!(response.metadata.internal_error.is_some());
                     let response = response.canister_response;
