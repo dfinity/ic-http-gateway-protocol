@@ -22,11 +22,10 @@ pub enum HttpGatewayError {
     #[error(transparent)]
     HttpError(#[from] Arc<http::Error>),
 
-    #[error(r#"Failed to parse the "{header_name}" header value: "{header_value:?}""#)]
-    HeaderValueParsingError {
-        header_name: String,
-        header_value: String,
-    },
+    /// A request header value is not visible ASCII. The value is left out because it
+    /// can hold credentials, such as cookies.
+    #[error(r#"Failed to parse the "{header_name}" header value"#)]
+    HeaderValueParsingError { header_name: String },
 }
 
 impl From<AgentError> for HttpGatewayError {
