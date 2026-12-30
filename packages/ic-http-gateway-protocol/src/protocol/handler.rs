@@ -1980,6 +1980,38 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_fail_streamed_body_without_length_of_its_content_length() {
+            // The body that the callbacks stream must have the length that the canister states
+            // for it, like any other streamed body.
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let total = streamed_body(2).len();
+            for (length, is_ok) in [(total, true), (total + 1, false), (total - 1, false)] {
+                let replica = Arc::new(MockReplica {
+                    callback_principal: canister_id,
+                    callbacks_with_token: 2,
+                    callback_calls: AtomicUsize::new(0),
+                    status_code: 200,
+                    headers: vec![("Content-Length".to_string(), length.to_string())],
+                    streaming: true,
+                    upgrade: false,
+                    update_calls: AtomicUsize::new(0),
+                    large_token_at: None,
+                });
+                let response = send_request(&replica, canister_id, None, true, None).await;
+                assert_eq!(
+                    response.canister_response.headers()[http_header::CONTENT_LENGTH],
+                    length.to_string()
+                );
+                let body = response.canister_response.into_body().collect().await;
+                assert_eq!(body.is_ok(), is_ok, "{length}");
+                if let Ok(body) = body {
+                    assert_eq!(body.to_bytes(), streamed_body(2));
+                }
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 3);
+            }
+        }
+
+        #[tokio::test]
         async fn should_stream_unverified_body_if_verification_is_skipped() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
 
@@ -2495,6 +2527,61 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_not_fetch_rest_of_asset_for_head_request() {
+            // The response to a HEAD request has the length of the whole asset, like the one to
+            // a GET request, and no body.
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/some_file").build();
+            let cel_expr = DefaultCelExpression::ResponseOnly(
+                DefaultCelBuilder::response_only_certification()
+                    .with_response_certification(
+                        DefaultResponseCertification::certified_response_headers(vec![
+                            "content-range",
+                        ]),
+                    )
+                    .build(),
+            );
+            let mut chunk = HttpResponse::builder()
+                .with_status_code(StatusCode::PARTIAL_CONTENT)
+                .with_headers(vec![
+                    ("Content-Range".to_string(), "bytes 0-2/6".to_string()),
+                    ("Content-Length".to_string(), "3".to_string()),
+                ])
+                .with_body(vec![1, 2, 3])
+                .build();
+            certifier.certify_v2(&request, &mut chunk, &cel_expr);
+            let reply = encode_http_response(&chunk);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .method("HEAD")
+                .uri("/some_file")
+                .body(Bytes::new())
+                .unwrap();
+            let response = process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let response = response.canister_response;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[http_header::CONTENT_LENGTH], "6");
+            assert!(!response.headers().contains_key(http_header::CONTENT_RANGE));
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.is_empty());
+            // the rest of the asset is not fetched for a HEAD request
+            assert_eq!(replica.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
         async fn should_stitch_first_chunk_from_update_call_with_certified_continuation() {
             // Verification is enabled: the first chunk is certified by the update call, and the
             // continuation must certify its Content-Range header. Unlike a body that an update
@@ -2995,6 +3082,46 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_return_certified_skip_with_its_certificate_expression_to_head_request() {
+            // The response loses its body, not the header that tells that verification is
+            // skipped for it.
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            let mut response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(b"uncertified".to_vec())
+                .build();
+            certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+            let reply = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .method("HEAD")
+                .uri("/")
+                .body(Bytes::new())
+                .unwrap();
+            let response =
+                process_request(&agent, request, canister_id, false, None, None, 2).await;
+            assert!(response.metadata.internal_error.is_none());
+            assert_eq!(response.metadata.response_verification_version, Some(2));
+            let response = response.canister_response;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[http_header::CONTENT_LENGTH], "11");
+            let expression = response.headers()[CERTIFICATE_EXPRESSION_HEADER_NAME]
+                .to_str()
+                .unwrap();
+            assert!(expression.contains("no_certification"));
+            assert!(response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+
+        #[tokio::test]
         async fn should_not_return_certificate_expression_of_skip_for_certified_response() {
             let response = request_response(2, || pruned([0; 32]), 2).await;
 
@@ -3091,6 +3218,32 @@ mod tests {
                 assert_eq!(response.metadata.response_verification_version, Some(1));
                 assert_eq!(response.canister_response.status(), status_code);
             }
+        }
+
+        #[tokio::test]
+        async fn should_frame_v1_response_without_its_denied_headers() {
+            // The headers of a v1 response are not certified: some are dropped for that, and
+            // the ones that frame the response are made to agree with its body.
+            let headers = [
+                ("Connection", "x-hop"),
+                ("X-Hop", "1"),
+                ("Cache-Control", "max-age=1"),
+                ("Content-Length", "3"),
+                ("X-Keep", "1"),
+            ];
+            let response = request_v1_response(StatusCode::OK, &headers).await;
+            assert_eq!(response.metadata.response_verification_version, Some(1));
+            let response = response.canister_response;
+            let mut names: Vec<_> = response
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["content-length", "ic-certificate", "x-keep"]);
+            assert_eq!(response.headers()[http_header::CONTENT_LENGTH], "14");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "certified body");
         }
 
         #[tokio::test]
