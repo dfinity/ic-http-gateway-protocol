@@ -5,7 +5,7 @@ use crate::{
     CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
     HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult, ResponseBodyStream,
     StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
-    UNCERTIFIED_CONTENT_RANGE_ERROR,
+    UNCERTIFIED_CONTENT_RANGE_ERROR, V1_DENIED_HEADER_NAMES,
 };
 use candid::Principal;
 use futures::{stream, StreamExt};
@@ -244,6 +244,15 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
         name.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME)
             && value.contains("no_certification")
     })
+}
+
+/// Whether a header of a response verified with v1, which does not certify headers, is
+/// dropped: `Cache-Control` and the targeted variants such as `CDN-Cache-Control`, and the
+/// other headers that could redirect the client, make a proxy in front of the gateway replace
+/// the response, or set how long caches keep the response.
+fn is_v1_denied_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(CACHE_HEADER_NAME) || V1_DENIED_HEADER_NAMES.contains(&name.as_str())
 }
 
 /// Whether an `Accept-Encoding` header with `values`, one for each of its lines, excludes the
@@ -702,12 +711,16 @@ async fn process_request_unframed(
 
         Some(validation_info) => {
             if validation_info.verification_version < 2 {
-                // status codes are not certified in v1, reject known dangerous status codes
-                if agent_response.status_code >= 300 && agent_response.status_code < 400 {
+                // status codes are not certified in v1, reject known dangerous status codes:
+                // redirects, and 410, which browsers keep cached indefinitely unless a header,
+                // which is not certified either, says otherwise
+                if (300..400).contains(&agent_response.status_code)
+                    || agent_response.status_code == StatusCode::GONE.as_u16()
+                {
                     return HttpGatewayResponse {
                         canister_response: create_err_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "Response verification v1 does not allow redirects",
+                            "Response verification v1 does not allow redirects or 410 responses",
                         ),
                         metadata: HttpGatewayResponseMetadata {
                             upgraded_to_update_call: is_update_call,
@@ -721,7 +734,7 @@ async fn process_request_unframed(
 
                 // headers are also not certified in v1, filter known dangerous headers
                 for HeaderField(name, value) in &agent_response.headers {
-                    if !name.eq_ignore_ascii_case(CACHE_HEADER_NAME) {
+                    if !is_v1_denied_header(name) {
                         response_builder = response_builder.header(name.as_ref(), value.as_ref());
                     }
                 }
@@ -2737,6 +2750,107 @@ mod tests {
                 .headers()
                 .get(FORGED_HEADER.0)
                 .is_none());
+        }
+    }
+
+    mod v1_headers {
+        use super::*;
+        use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+
+        /// Requests `/` from a replica that answers with a response with `status_code` and
+        /// `headers` whose body is certified with response verification v1.
+        async fn request_v1_response(
+            status_code: StatusCode,
+            headers: &[(&str, &str)],
+        ) -> HttpGatewayResponse {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let mut response = HttpResponse::builder()
+                .with_status_code(status_code)
+                .with_headers(
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                )
+                .with_body(b"certified body".to_vec())
+                .build();
+            certifier.certify_v1("/", &mut response);
+            let reply = encode_http_response(&response);
+            let replica = MockReplica::new(move |_| reply.clone());
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+            process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn should_reject_uncertified_redirect_and_gone_status_codes() {
+            let headers = [("Location", "https://example.com")];
+            for status_code in [300, 301, 302, 304, 308, 399, 410] {
+                let status_code = StatusCode::from_u16(status_code).unwrap();
+                let response = request_v1_response(status_code, &headers).await;
+
+                assert_eq!(response.metadata.response_verification_version, Some(1));
+                let response = response.canister_response;
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(!response.headers().contains_key(http_header::LOCATION));
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    body, "Response verification v1 does not allow redirects or 410 responses",
+                    "{status_code}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_serve_other_uncertified_status_codes() {
+            for status_code in [200, 299, 400, 404, 409, 411, 500] {
+                let status_code = StatusCode::from_u16(status_code).unwrap();
+                let response = request_v1_response(status_code, &[]).await;
+
+                assert_eq!(response.metadata.response_verification_version, Some(1));
+                assert_eq!(response.canister_response.status(), status_code);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_drop_uncertified_redirect_and_cache_headers() {
+            let headers = [
+                ("Content-Type", "text/html"),
+                ("X-Custom", "kept"),
+                ("Cache-Control", "max-age=31536000"),
+                ("REFRESH", "0; url=https://example.com"),
+                ("Expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
+                ("Pragma", "cache"),
+                ("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                ("Surrogate-Control", "max-age=31536000"),
+                ("CDN-Cache-Control", "max-age=31536000"),
+                ("Cloudflare-CDN-Cache-Control", "max-age=31536000"),
+                ("Edge-Control", "cache-maxage=365d"),
+                ("X-Accel-Expires", "31536000"),
+                ("X-Accel-Redirect", "/internal/other"),
+            ];
+            let response = request_v1_response(StatusCode::OK, &headers).await;
+
+            assert_eq!(response.metadata.response_verification_version, Some(1));
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let names: Vec<_> = response
+                .canister_response
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .collect();
+            assert_eq!(names, ["content-type", "x-custom", "ic-certificate"]);
         }
     }
 

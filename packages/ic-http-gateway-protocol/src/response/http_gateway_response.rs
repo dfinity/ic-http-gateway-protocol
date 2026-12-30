@@ -17,7 +17,12 @@ pub type CanisterResponse = Response<HttpGatewayResponseBody>;
 /// A response from the HTTP gateway.
 pub struct HttpGatewayResponse {
     /// The certified response, excluding uncertified headers.
-    /// If response verification v1 is used, the original, uncertified headers are returned.
+    ///
+    /// Response verification v1 certifies neither the status code nor the headers. If it is
+    /// used, the original, uncertified headers are returned, except those that could redirect
+    /// the client or set how long caches keep the response, such as `Cache-Control`, `Expires`
+    /// and `Refresh`, which are dropped. A response with a 3xx or 410 status code is replaced
+    /// with an error response.
     pub canister_response: CanisterResponse,
 
     /// Additional metadata regarding the response.
