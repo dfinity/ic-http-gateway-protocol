@@ -59,12 +59,13 @@ fn may_skip_certification(headers: &[HeaderField]) -> bool {
 /// Whether an `Accept-Encoding` header with `values`, one for each of its lines, excludes the
 /// `identity` coding: with `identity;q=0`, or with `*;q=0` and no weight for `identity`.
 fn excludes_identity_coding<'a>(values: impl Iterator<Item = &'a str> + Clone) -> bool {
-    // The weight of a coding that the header lists: 1 unless its `q` parameter gives another.
-    let weight = |name: &str| {
+    // The weights of a coding, one for each time the header lists it: 1 unless its `q`
+    // parameter gives another.
+    let weights = |name: &str| {
         values
             .clone()
             .flat_map(|value| value.split(','))
-            .find_map(|encoding| {
+            .filter_map(|encoding| {
                 let mut parts = encoding.split(';').map(str::trim);
                 parts
                     .next()
@@ -78,8 +79,15 @@ fn excludes_identity_coding<'a>(values: impl Iterator<Item = &'a str> + Clone) -
                 });
                 Some(weight.unwrap_or(1.0))
             })
+            .collect::<Vec<_>>()
     };
-    weight("identity").or_else(|| weight("*")) == Some(0.0)
+    // Any weight of 0 for the coding excludes it, even if the header lists it again.
+    let identity_weights = weights("identity");
+    if identity_weights.is_empty() {
+        weights("*").contains(&0.0)
+    } else {
+        identity_weights.contains(&0.0)
+    }
 }
 
 /// Returns the value that a line of the `Accept-Encoding` header with `value` is sent to the
@@ -659,7 +667,7 @@ mod tests {
     #[test]
     fn test_sent_accept_encoding() {
         // the lines of an Accept-Encoding header, and the lines that are sent for them
-        let inputs: [(&[&str], &[&str]); 21] = [
+        let inputs: [(&[&str], &[&str]); 25] = [
             (&["gzip"], &["gzip, identity"]),
             (&["gzip, deflate,br"], &["gzip, deflate, br, identity"]),
             (&["*"], &["*, identity"]),
@@ -679,8 +687,19 @@ mod tests {
             (&["gzip, Identity ; Q=0.000"], &["gzip, Identity ; Q=0.000"]),
             (&["gzip, *;q=0"], &["gzip, *;q=0"]),
             (&["gzip, * ;q=0.0"], &["gzip, * ;q=0.0"]),
+            // even if it is listed again with another weight
+            (
+                &["identity;q=0.5, identity;q=0"],
+                &["identity;q=0.5, identity;q=0"],
+            ),
+            (&["identity, identity;q=0"], &["identity, identity;q=0"]),
+            (&["*;q=0.5, gzip, *;q=0"], &["*;q=0.5, gzip, *;q=0"]),
             // by another line of the header
             (&["gzip", "*;q=0"], &["gzip", "*;q=0"]),
+            (
+                &["identity;q=0.5", "identity;q=0"],
+                &["identity;q=0.5", "identity;q=0"],
+            ),
             (&["identity;q=0", "gzip, br"], &["identity;q=0", "gzip, br"]),
             // a weight for the coding goes before the one for any other coding
             (
