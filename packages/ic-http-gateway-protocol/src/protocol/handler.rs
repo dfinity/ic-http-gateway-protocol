@@ -1,13 +1,13 @@
 use super::{check_certificate_expression_header, validate};
 use crate::{
-    get_206_stream_response_body_and_total_length, get_206_trusted_headers,
+    decode_reply, get_206_stream_response_body_and_total_length, get_206_trusted_headers,
     get_body_and_streaming_body_with_callback_limit, is_content_range_trusted, AgentResponseAny,
     CanisterRequest, CanisterResponse, HttpGatewayError, HttpGatewayResponse,
     HttpGatewayResponseBody, HttpGatewayResponseMetadata, HttpGatewayResult, ResponseBodyStream,
     StreamingCallbackCount, ACCEPT_ENCODING_HEADER_NAME, CACHE_HEADER_NAME,
     UNCERTIFIED_CONTENT_RANGE_ERROR, V1_DENIED_HEADER_NAMES,
 };
-use candid::Principal;
+use candid::{CandidType, Principal};
 use futures::{stream, StreamExt};
 use http::header as http_header;
 use http::{Method, Response, StatusCode};
@@ -20,12 +20,23 @@ use ic_agent::{
 use ic_http_certification::{HttpRequest, HttpResponse, CERTIFICATE_EXPRESSION_HEADER_NAME};
 use ic_response_verification::MAX_VERIFICATION_VERSION;
 use ic_utils::{
-    call::{AsyncCall, SyncCall},
+    call::SyncCall,
     interfaces::{
         http_request::{HeaderField, StreamingStrategy},
         HttpRequestCanister,
     },
 };
+
+/// The argument of `http_request_update`, as `HttpRequestCanister::http_request_update` encodes it.
+/// The update call is made with the agent, which gives the reply bytes, so that the reply is
+/// decoded with [`decode_reply`].
+#[derive(CandidType)]
+struct HttpUpdateRequest<'a> {
+    method: &'a str,
+    url: &'a str,
+    headers: Vec<HeaderField<'a>>,
+    body: &'a [u8],
+}
 
 fn create_err_response(status_code: StatusCode, msg: &str) -> CanisterResponse {
     let mut response = Response::new(HttpGatewayResponseBody::Right(Full::from(
@@ -432,15 +443,16 @@ async fn process_request_unframed(
         .into_iter();
 
     let query_result = canister
-        .http_request_custom(
+        .http_request(
             http_request.method().as_str(),
             http_request.url(),
             header_fields.clone(),
             http_request.body(),
             Some(&u16::from(MAX_VERIFICATION_VERSION)),
         )
-        .call()
-        .await;
+        .call_raw()
+        .await
+        .and_then(|reply| decode_reply::<(AgentResponseAny,)>(&reply));
 
     let agent_response = match query_result {
         Ok((response,)) => response,
@@ -459,16 +471,21 @@ async fn process_request_unframed(
     };
 
     let is_update_call = agent_response.upgrade == Some(true);
-    let agent_response: AgentResponseAny = if is_update_call {
-        let update_result = canister
-            .http_request_update_custom(
-                http_request.method().as_str(),
-                http_request.url(),
-                header_fields.clone(),
-                http_request.body(),
-            )
-            .call_and_wait()
-            .await;
+    let mut agent_response: AgentResponseAny = if is_update_call {
+        let update_result = match candid::encode_one(HttpUpdateRequest {
+            method: http_request.method().as_str(),
+            url: http_request.url(),
+            headers: header_fields.clone().collect(),
+            body: http_request.body(),
+        }) {
+            Ok(arg) => agent
+                .update(&canister_id, "http_request_update")
+                .with_arg(arg)
+                .call_and_wait()
+                .await
+                .and_then(|reply| decode_reply::<(AgentResponseAny,)>(&reply)),
+            Err(e) => Err(AgentError::CandidError(Box::new(e))),
+        };
 
         match update_result {
             Ok((response,)) => response,
@@ -539,7 +556,9 @@ async fn process_request_unframed(
         _ => {
             get_body_and_streaming_body_with_callback_limit(
                 agent,
-                &agent_response,
+                &agent_response.body,
+                // The token is moved into the body stream, so that it is not kept twice.
+                agent_response.streaming_strategy.take(),
                 max_verified_streamed_body_size,
                 max_verified_streamed_body_callbacks,
                 &streaming_callbacks,
@@ -1138,8 +1157,9 @@ mod tests {
             cbor_query_reply, certified_call_reply, no_metadata_read_state_reply,
             read_state_reply_for, TestCertifier,
         };
-        use candid::{Encode, Func};
-        use ic_agent::agent::HttpService;
+        use crate::MAX_STREAMING_TOKEN_DECODING_COST;
+        use candid::{Decode, Encode, Func};
+        use ic_agent::agent::{Envelope, EnvelopeContent, HttpService};
         use ic_http_certification::{DefaultCelBuilder, DefaultCelExpression};
         use ic_utils::interfaces::http_request::{
             CallbackStrategy, HttpRequestStreamingCallback, HttpResponse as AgentResponse,
@@ -1163,6 +1183,10 @@ mod tests {
         ///
         /// If `upgrade` is set, the response to `http_request` asks for an upgrade to an update
         /// call, which the replica answers with the same response, with a certificate.
+        ///
+        /// If `large_token_at` is set, the token of the response (`Some(0)`: the reply to the
+        /// update call if `upgrade` is set, otherwise to `http_request`) or of the reply to that
+        /// callback is too large to be decoded.
         #[derive(Debug)]
         struct MockReplica {
             callback_principal: Principal,
@@ -1173,6 +1197,11 @@ mod tests {
             streaming: bool,
             upgrade: bool,
             update_calls: AtomicUsize,
+            large_token_at: Option<usize>,
+        }
+
+        fn large_token() -> String {
+            "x".repeat(MAX_STREAMING_TOKEN_DECODING_COST)
         }
 
         impl MockReplica {
@@ -1198,7 +1227,11 @@ mod tests {
                                     },
                                     PhantomData,
                                 ),
-                                token: "0".to_string(),
+                                token: if self.large_token_at == Some(0) && upgrade != Some(true) {
+                                    large_token()
+                                } else {
+                                    "0".to_string()
+                                },
                             })
                         }),
                         upgrade,
@@ -1215,15 +1248,29 @@ mod tests {
 
             fn reply(&self, url: &str, body: &[u8]) -> Vec<u8> {
                 assert!(url.ends_with("/query"), "unexpected request to {url}");
-                let is_callback = body
-                    .windows(CALLBACK_METHOD.len())
-                    .any(|w| w == CALLBACK_METHOD.as_bytes());
+                let envelope: Envelope = serde_cbor::from_slice(body).unwrap();
+                let EnvelopeContent::Query {
+                    method_name, arg, ..
+                } = envelope.content.as_ref()
+                else {
+                    panic!("unexpected content of a request to {url}");
+                };
 
-                if is_callback {
+                if method_name == CALLBACK_METHOD {
                     let calls = self.callback_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Each callback is given the token of the reply before it: that of the
+                    // response first, then that of the callback before it.
+                    let token = Decode!(arg, String).unwrap();
+                    assert_eq!(token, (calls - 1).to_string(), "token of callback {calls}");
                     Encode!(&StreamingCallbackHttpResponse::<String> {
                         body: CHUNK.to_vec(),
-                        token: (calls <= self.callbacks_with_token).then(|| calls.to_string()),
+                        token: (calls <= self.callbacks_with_token).then(|| {
+                            if self.large_token_at == Some(calls) {
+                                large_token()
+                            } else {
+                                calls.to_string()
+                            }
+                        }),
                     })
                     .unwrap()
                 } else {
@@ -1306,6 +1353,7 @@ mod tests {
                 streaming: true,
                 upgrade: false,
                 update_calls: AtomicUsize::new(0),
+                large_token_at: None,
             });
             let response = send_request_with_callback_limit(
                 &replica,
@@ -1394,6 +1442,7 @@ mod tests {
                 streaming: true,
                 upgrade: false,
                 update_calls: AtomicUsize::new(0),
+                large_token_at: None,
             });
             let response = send_request(
                 &replica,
@@ -1626,6 +1675,7 @@ mod tests {
                 streaming,
                 upgrade: true,
                 update_calls: AtomicUsize::new(0),
+                large_token_at: None,
             });
             let root_key = TestCertifier::new(canister_id).root_key();
             let response = send_request(
@@ -1734,6 +1784,7 @@ mod tests {
                         streaming: true,
                         upgrade: false,
                         update_calls: AtomicUsize::new(0),
+                        large_token_at: None,
                     });
                     let response =
                         send_request(&replica, canister_id, None, skip_verification, max_size)
@@ -1746,6 +1797,109 @@ mod tests {
                     );
                     assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
                 }
+            }
+        }
+
+        /// A replica answering with `large_token_at` set, and, if `upgrade` is set, asking for an
+        /// upgrade to an update call.
+        fn replica_with_large_token(
+            canister_id: Principal,
+            upgrade: bool,
+            large_token_at: usize,
+        ) -> Arc<MockReplica> {
+            Arc::new(MockReplica {
+                callback_principal: canister_id,
+                callbacks_with_token: 2,
+                callback_calls: AtomicUsize::new(0),
+                status_code: 200,
+                headers: vec![],
+                streaming: true,
+                upgrade,
+                update_calls: AtomicUsize::new(0),
+                large_token_at: Some(large_token_at),
+            })
+        }
+
+        /// Whether the debug output of an error, which, unlike its message, includes the cause of a
+        /// decoding error, says that a token is too large.
+        fn is_token_too_large(error: &str) -> bool {
+            error.contains("Skipping cost exceeds the limit")
+        }
+
+        #[tokio::test]
+        async fn should_reject_response_with_too_large_token() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let root_key = TestCertifier::new(canister_id).root_key();
+
+            for upgrade in [false, true] {
+                for skip_verification in [false, true] {
+                    for max_size in [None, Some(usize::MAX)] {
+                        let replica = replica_with_large_token(canister_id, upgrade, 0);
+                        let response = send_request(
+                            &replica,
+                            canister_id,
+                            Some(root_key.clone()),
+                            skip_verification,
+                            max_size,
+                        )
+                        .await;
+
+                        assert_rejected(&response);
+                        assert_eq!(response.metadata.upgraded_to_update_call, upgrade);
+                        assert_matches::assert_matches!(
+                            &response.metadata.internal_error,
+                            Some(e) if is_token_too_large(&format!("{e:?}"))
+                        );
+                        assert_eq!(
+                            replica.update_calls.load(Ordering::SeqCst),
+                            usize::from(upgrade)
+                        );
+                        assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn should_fail_streamed_body_with_too_large_token() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            for skip_verification in [false, true] {
+                let replica = replica_with_large_token(canister_id, false, 1);
+                let response =
+                    send_request(&replica, canister_id, None, skip_verification, None).await;
+
+                assert_streamed_unverified(&response, StatusCode::OK);
+                let mut body = response.canister_response.into_body();
+                let initial_body = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(initial_body, INITIAL_BODY);
+                let error = body.frame().await.unwrap().unwrap_err();
+                assert!(is_token_too_large(&format!("{error:?}")));
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_collected_body_with_too_large_token() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+
+            for skip_verification in [false, true] {
+                let replica = replica_with_large_token(canister_id, false, 2);
+                let response = send_request(
+                    &replica,
+                    canister_id,
+                    None,
+                    skip_verification,
+                    Some(usize::MAX),
+                )
+                .await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(e) if is_token_too_large(&format!("{e:?}"))
+                );
+                assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 2);
             }
         }
 
@@ -1803,6 +1957,7 @@ mod tests {
                             streaming: true,
                             upgrade,
                             update_calls: AtomicUsize::new(0),
+                            large_token_at: None,
                         })
                     };
 
@@ -1954,6 +2109,7 @@ mod tests {
                     streaming: true,
                     upgrade: false,
                     update_calls: AtomicUsize::new(0),
+                    large_token_at: None,
                 });
                 let root_key = TestCertifier::new(canister_id).root_key();
                 let response =
@@ -1984,6 +2140,120 @@ mod tests {
                 assert!(matches!(response.canister_response.body(), Either::Left(_)));
                 assert_eq!(collect_body(response).await, streamed_body(5));
             }
+        }
+    }
+
+    mod update_call {
+        use super::*;
+        use crate::test_utils::{
+            encode_http_response, encode_upgrade_http_response, MockReplica, TestCertifier,
+        };
+        use candid::{Decode, Deserialize};
+        use ic_agent::agent::{Envelope, EnvelopeContent};
+        use ic_utils::{
+            call::AsyncCall,
+            interfaces::http_request::{HttpRequestStreamingCallbackAny, Token},
+        };
+        use std::sync::{Arc, Mutex};
+
+        /// The argument of `http_request_update`, as a canister decodes it.
+        #[derive(CandidType, Deserialize)]
+        struct CanisterUpdateRequest {
+            method: String,
+            url: String,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        }
+
+        #[tokio::test]
+        async fn should_encode_update_request_like_the_canister_interface() {
+            const URL: &str = "/upload?name=a%20b&empty=";
+            const BODY: &[u8] = &[0, 159, 146, 150, 255, 0];
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let response = HttpResponse::builder()
+                .with_status_code(StatusCode::OK)
+                .with_body(b"updated".to_vec())
+                .build();
+            let (upgrade_reply, update_reply) = (
+                encode_upgrade_http_response(&response),
+                encode_http_response(&response),
+            );
+            // the arguments of the update calls that the replica receives
+            let update_args = Arc::new(Mutex::new(vec![]));
+            let replica = {
+                let update_args = update_args.clone();
+                MockReplica::new(move |envelope| {
+                    let envelope: Envelope = serde_cbor::from_slice(envelope).unwrap();
+                    match envelope.content.as_ref() {
+                        EnvelopeContent::Call {
+                            method_name, arg, ..
+                        } => {
+                            assert_eq!(method_name, "http_request_update");
+                            update_args.lock().unwrap().push(arg.clone());
+                            update_reply.clone()
+                        }
+                        _ => upgrade_reply.clone(),
+                    }
+                })
+            };
+            let agent = replica.agent(certifier.root_key());
+            let request = Request::builder()
+                .method("POST")
+                .uri(URL)
+                .header("Accept-Encoding", "gzip")
+                .header("Content-Type", "application/octet-stream")
+                .header("x-request-id", "some-request-id")
+                .body(Bytes::from_static(BODY))
+                .unwrap();
+
+            let response = process_request(
+                &agent,
+                request,
+                canister_id,
+                false,
+                None,
+                None,
+                MIN_VERIFICATION_VERSION,
+            )
+            .await;
+
+            assert!(response.metadata.upgraded_to_update_call);
+            assert_eq!(response.canister_response.status(), StatusCode::OK);
+            let body = response.canister_response.into_body().collect().await;
+            assert_eq!(body.unwrap().to_bytes(), "updated");
+            let sent_arg = update_args.lock().unwrap().pop().unwrap();
+            let sent = Decode!(&sent_arg, CanisterUpdateRequest).unwrap();
+            assert_eq!(sent.method, "POST");
+            assert_eq!(sent.url, URL);
+            assert_eq!(sent.body, BODY);
+            let mut headers = sent.headers.clone();
+            headers.sort();
+            let expected_headers = [
+                ("accept-encoding", "gzip, identity"),
+                ("content-type", "application/octet-stream"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+            assert_eq!(headers, expected_headers);
+
+            // The interface of the canister encodes the same request with the same bytes.
+            HttpRequestCanister::create(&agent, canister_id)
+                .http_request_update_custom::<_, Token, HttpRequestStreamingCallbackAny>(
+                    &sent.method,
+                    &sent.url,
+                    sent.headers
+                        .iter()
+                        .map(|(name, value)| HeaderField(name.into(), value.into()))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    &sent.body,
+                )
+                .call_and_wait()
+                .await
+                .unwrap();
+            let mut update_args = update_args.lock().unwrap();
+            assert_eq!(update_args.len(), 1);
+            assert_eq!(update_args.pop().unwrap(), sent_arg);
         }
     }
 

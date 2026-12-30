@@ -3,7 +3,7 @@ use crate::{
     HttpGatewayResponseBody, ResponseBodyStream, ResponseBodyStreamItem, StreamingCallbackCount,
 };
 use bytes::Bytes;
-use candid::Principal;
+use candid::{decode_args_with_config, utils::ArgumentDecoder, DecoderConfig, Principal};
 use futures::{future, stream, Stream, StreamExt, TryStreamExt};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full};
@@ -28,6 +28,34 @@ static MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT: usize = 1000;
 static STREAM_CALLBACK_BUFFER: usize = 2;
 
 pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny>;
+
+/// The most work that decoding the streaming token of one reply may take, as counted by
+/// [`DecoderConfig::set_skipping_quota`]: at least one unit per byte of the token's values on the
+/// wire and per value it holds, and more for the elements of vectors and the fields of records, so
+/// this also bounds the size of the decoded token.
+///
+/// The quota is shared by all the values of a reply that have no fixed type: the token, the
+/// streaming callback, and any field that is not part of the interface, which is skipped. A reply
+/// to `http_request`, `http_request_update` or a streaming callback that needs more for them is
+/// rejected while it is decoded, before the token is built. This applies whether or not the
+/// reply has a streaming strategy: one with an unknown field of 10 kB is rejected, for instance.
+/// The status code, headers and body have a fixed type and are not counted. The tokens of asset
+/// canisters, small records, need a few hundred.
+pub const MAX_STREAMING_TOKEN_DECODING_COST: usize = 10_000;
+
+/// Decodes the reply of `http_request`, `http_request_update` or a streaming callback, limiting
+/// the work spent on its streaming token, and on its other values of no fixed type, to
+/// [`MAX_STREAMING_TOKEN_DECODING_COST`].
+///
+/// The error for a reply that cannot be decoded does not include the reply: by default, it would
+/// come with a hex dump of all of it, twice its size, which would be kept with the error and
+/// copied into the error response.
+pub(crate) fn decode_reply<T: for<'a> ArgumentDecoder<'a>>(bytes: &[u8]) -> Result<T, AgentError> {
+    let mut config = DecoderConfig::new();
+    config.set_skipping_quota(MAX_STREAMING_TOKEN_DECODING_COST);
+    config.set_full_error_message(false);
+    decode_args_with_config(bytes, &config).map_err(|e| AgentError::CandidError(Box::new(e)))
+}
 
 /// The message of the [`AgentError::InvalidHttpResponse`] error for a 206 response to a request
 /// without a `Range` header whose `Content-Range` header is not covered by its verification, e.g.
@@ -56,7 +84,8 @@ pub async fn get_body_and_streaming_body(
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     get_body_and_streaming_body_with_callback_limit(
         agent,
-        response,
+        &response.body,
+        response.streaming_strategy.clone(),
         max_verified_body_size,
         None,
         callbacks,
@@ -67,81 +96,71 @@ pub async fn get_body_and_streaming_body(
 /// Same as [`get_body_and_streaming_body`], but if `max_verified_callbacks` is set, a streamed
 /// body is collected with at most that many callbacks: one that does not end within them is
 /// returned as a stream that cannot be verified, like one that exceeds `max_verified_body_size`.
+///
+/// `body` and `streaming_strategy` are those of the response. The streaming token is moved into
+/// the stream of chunks, which is the only place it is kept.
 pub(crate) async fn get_body_and_streaming_body_with_callback_limit(
     agent: &Agent,
-    response: &AgentResponseAny,
+    body: &[u8],
+    streaming_strategy: Option<StreamingStrategy<Token, HttpRequestStreamingCallbackAny>>,
     max_verified_body_size: Option<usize>,
     max_verified_callbacks: Option<usize>,
     callbacks: &StreamingCallbackCount,
 ) -> Result<HttpGatewayResponseBody, AgentError> {
     // if we already have the full body, we can return it early
-    let Some(StreamingStrategy::Callback(callback_strategy)) = response.streaming_strategy.clone()
-    else {
-        return Ok(HttpGatewayResponseBody::Right(Full::from(
-            response.body.clone(),
-        )));
+    let Some(StreamingStrategy::Callback(callback_strategy)) = streaming_strategy else {
+        return Ok(HttpGatewayResponseBody::Right(Full::from(body.to_vec())));
     };
 
-    let mut body = response.body.clone();
-    let mut token = Some(callback_strategy.token);
-    // Callbacks made to collect the body count towards the limit for the whole stream.
-    let mut callback_count = 0;
+    let mut body = body.to_vec();
+    // The same stream collects the body and, if it is not collected in full, streams the rest,
+    // so the callbacks made to collect it count towards the limit for the whole stream.
+    let mut chunks = create_stream(
+        agent.clone(),
+        callback_strategy.callback,
+        Some(callback_strategy.token),
+        MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
+        callbacks.clone(),
+    )
+    .boxed();
 
     if let Some(max_body_size) = max_verified_body_size {
-        let mut chunks = std::pin::pin!(create_stream(
-            agent.clone(),
-            callback_strategy.callback.clone(),
-            token.clone(),
-            MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT,
-            callbacks.clone(),
-        ));
-
+        let mut callback_count = 0;
+        let mut has_more_chunks = true;
         let max_callbacks = max_verified_callbacks.unwrap_or(usize::MAX);
         while body.len() <= max_body_size && callback_count < max_callbacks {
-            let Some((mut chunk, next_token)) = chunks.try_next().await? else {
+            let Some((mut chunk, has_more)) = chunks.try_next().await? else {
                 break;
             };
             callback_count += 1;
             body.append(&mut chunk);
-            token = next_token;
+            has_more_chunks = has_more;
         }
 
         // the whole body was collected within the limit,
         // return it as a standard response body so it will be verified
-        if token.is_none() && body.len() <= max_body_size {
+        if !has_more_chunks && body.len() <= max_body_size {
             return Ok(HttpGatewayResponseBody::Right(Full::from(body)));
         }
 
         // The last callback that the stream may make did not end the body: the stream would fail
         // right after the collected part, so reject it before anything is served
-        if token.is_some() && callback_count == MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT {
+        if has_more_chunks && callback_count == MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT {
             return Err(callback_limit_exceeded());
         }
     }
 
     // fallback to uncertified streaming using what we've streamed so far as the initial body
-    let body_stream = create_body_stream(
-        agent.clone(),
-        callback_strategy.callback,
-        token,
-        body,
-        MAX_HTTP_REQUEST_STREAM_CALLBACK_CALL_COUNT - callback_count,
-        callbacks.clone(),
-    );
-
-    Ok(HttpGatewayResponseBody::Left(body_stream))
+    Ok(HttpGatewayResponseBody::Left(create_body_stream(
+        chunks, body,
+    )))
 }
 
 fn create_body_stream(
-    agent: Agent,
-    callback: HttpRequestStreamingCallbackAny,
-    token: Option<Token>,
+    chunks: impl Stream<Item = Result<(Vec<u8>, bool), AgentError>> + Send + 'static,
     initial_body: Vec<u8>,
-    max_callback_count: usize,
-    callbacks: StreamingCallbackCount,
 ) -> ResponseBodyStream {
-    let chunks_stream = create_stream(agent, callback, token, max_callback_count, callbacks)
-        .map_ok(|(body, _)| body);
+    let chunks_stream = chunks.map_ok(|(body, _)| body);
 
     let body_stream = stream::once(async move { Ok(initial_body) })
         .chain(chunks_stream)
@@ -178,7 +197,8 @@ fn callback_limit_exceeded() -> AgentError {
 }
 
 /// Streams the chunks that the callbacks return, starting with `token`, with at most
-/// `max_callback_count` callbacks, and counts every callback made in `callbacks`.
+/// `max_callback_count` callbacks, and counts every callback made in `callbacks`. Each chunk comes
+/// with whether the body goes on after it. Only the stream keeps the token for the next callback.
 /// Fails if the body does not end within these callbacks, rather than ending as if it were
 /// complete.
 fn create_stream(
@@ -187,7 +207,7 @@ fn create_stream(
     token: Option<Token>,
     max_callback_count: usize,
     callbacks: StreamingCallbackCount,
-) -> impl Stream<Item = Result<(Vec<u8>, Option<Token>), AgentError>> {
+) -> impl Stream<Item = Result<(Vec<u8>, bool), AgentError>> {
     futures::stream::try_unfold(
         (agent, callback, token, max_callback_count, callbacks),
         |(agent, callback, token, remaining_calls, callbacks)| async move {
@@ -200,17 +220,15 @@ fn create_stream(
 
             callbacks.increment();
             let canister = HttpRequestCanister::create(&agent, callback.0.principal);
-            match canister
+            let reply = canister
                 .http_request_stream_callback(&callback.0.method, token)
-                .call()
-                .await
-            {
-                Ok((StreamingCallbackHttpResponse { body, token },)) => Ok(Some((
-                    (body, token.clone()),
-                    (agent, callback, token, remaining_calls - 1, callbacks),
-                ))),
-                Err(e) => Err(e),
-            }
+                .call_raw()
+                .await?;
+            let (StreamingCallbackHttpResponse { body, token },) = decode_reply(&reply)?;
+            Ok(Some((
+                (body, token.is_some()),
+                (agent, callback, token, remaining_calls - 1, callbacks),
+            )))
         },
     )
 }
@@ -581,8 +599,9 @@ fn create_206_stream(
                     &stream_state.http_request.body(),
                     Some(&u16::from(MAX_VERIFICATION_VERSION)),
                 )
-                .call()
-                .await;
+                .call_raw()
+                .await
+                .and_then(|reply| decode_reply::<(AgentResponseAny,)>(&reply));
             let agent_response = match query_result {
                 Ok((response,)) => response,
                 Err(e) => return Err(e),
@@ -701,7 +720,149 @@ fn create_206_stream(
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use candid::{CandidType, Encode, Nat};
     use std::borrow::Cow;
+
+    #[test]
+    fn should_decode_asset_canister_token() {
+        #[derive(CandidType)]
+        struct AssetToken {
+            key: String,
+            content_encoding: String,
+            index: Nat,
+            sha256: Option<Vec<u8>>,
+        }
+        // The body has a fixed type, so it does not count towards the quota of the token.
+        let body = vec![0xab; 3 * MAX_STREAMING_TOKEN_DECODING_COST];
+        let reply = Encode!(&StreamingCallbackHttpResponse {
+            body: body.clone(),
+            token: Some(AssetToken {
+                key: format!("/{}", "a".repeat(1000)),
+                content_encoding: "gzip".to_string(),
+                index: Nat::from(1_000_000u32),
+                sha256: Some(vec![0; 32]),
+            }),
+        })
+        .unwrap();
+
+        let (response,) = decode_reply::<(StreamingCallbackHttpResponse,)>(&reply).unwrap();
+        assert_eq!(response.body, body);
+        assert!(response.token.is_some());
+    }
+
+    #[test]
+    fn should_count_fields_that_are_not_part_of_the_interface() {
+        #[derive(CandidType)]
+        struct ReplyWithExtraField {
+            status_code: u16,
+            headers: Vec<HeaderField<'static>>,
+            body: Vec<u8>,
+            extra: Vec<u8>,
+        }
+        let reply = |extra_length| {
+            Encode!(&ReplyWithExtraField {
+                status_code: 200,
+                headers: vec![],
+                body: vec![0; 3 * MAX_STREAMING_TOKEN_DECODING_COST],
+                extra: vec![0; extra_length],
+            })
+            .unwrap()
+        };
+
+        // The body, which has a fixed type, is not counted, whatever its size.
+        let (response,) = decode_reply::<(AgentResponseAny,)>(&reply(100)).unwrap();
+        assert_eq!(response.body.len(), 3 * MAX_STREAMING_TOKEN_DECODING_COST);
+        assert!(response.streaming_strategy.is_none());
+
+        assert_matches!(
+            decode_reply::<(AgentResponseAny,)>(&reply(MAX_STREAMING_TOKEN_DECODING_COST)),
+            Err(e) if format!("{e:?}").contains("Skipping cost exceeds the limit")
+        );
+    }
+
+    #[test]
+    fn should_not_include_reply_in_decoding_error() {
+        const BODY_LENGTH: usize = 100_000;
+        // a reply with a large body that is rejected for its token
+        let oversized_token = Encode!(&StreamingCallbackHttpResponse {
+            body: vec![0xab; BODY_LENGTH],
+            token: Some(vec![(); 1_000_000]),
+        })
+        .unwrap();
+        // and one that is not a reply at all
+        let malformed = [b"DIDL".to_vec(), vec![0xab; BODY_LENGTH]].concat();
+
+        for reply in [oversized_token, malformed] {
+            assert!(reply.len() > BODY_LENGTH);
+            let error = decode_reply::<(StreamingCallbackHttpResponse,)>(&reply).unwrap_err();
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(text.len() < 2_000, "error of {} bytes", text.len());
+            }
+        }
+    }
+
+    #[test]
+    fn should_not_copy_remaining_arguments_for_each_option_of_token() {
+        use crate::test_utils::allocated_bytes;
+        use ic_utils::interfaces::http_request::{CallbackStrategy, HttpRequestStreamingCallback};
+
+        /// Options nested in each other.
+        #[derive(CandidType)]
+        struct Nested(Option<Box<Nested>>);
+        const DEPTH: usize = 100;
+        const ARGUMENTS: usize = 100_000;
+
+        let mut token = Nested(None);
+        for _ in 0..DEPTH {
+            token = Nested(Some(Box::new(token)));
+        }
+        let response = AgentResponse::<Nested, HttpRequestStreamingCallback<Nested>> {
+            status_code: 200,
+            headers: vec![],
+            body: vec![],
+            streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                callback: HttpRequestStreamingCallback(
+                    candid::Func {
+                        principal: Principal::anonymous(),
+                        method: "callback".to_string(),
+                    },
+                    std::marker::PhantomData,
+                ),
+                token,
+            })),
+            upgrade: None,
+        };
+        // The reply has many more arguments, which take one byte each: candid 0.10.35 copied
+        // the list of the arguments left to decode for each option that it decoded.
+        let mut builder = candid::ser::IDLBuilder::new();
+        builder.arg(&response).unwrap();
+        for _ in 0..ARGUMENTS {
+            builder.arg(&()).unwrap();
+        }
+        let reply = builder.serialize_to_vec().unwrap();
+        assert!(reply.len() < 2 * ARGUMENTS);
+
+        let (_, allocated) = allocated_bytes(|| decode_reply::<(AgentResponseAny,)>(&reply));
+
+        // at most one list of the arguments, not one for each option: that took 174 MB
+        assert!(allocated < 20_000_000, "allocated {allocated} bytes");
+    }
+
+    #[test]
+    fn should_not_decode_token_with_many_values_of_no_size() {
+        // a million values that take no bytes on the wire
+        let reply = Encode!(&StreamingCallbackHttpResponse {
+            body: vec![],
+            token: Some(vec![(); 1_000_000]),
+        })
+        .unwrap();
+        assert!(reply.len() < 100);
+
+        assert_matches!(
+            decode_reply::<(StreamingCallbackHttpResponse,)>(&reply),
+            Err(e) if format!("{e:?}").contains("Skipping cost exceeds the limit")
+        );
+    }
 
     #[test]
     fn should_parse_content_range_header_str() {
@@ -1223,10 +1384,13 @@ mod tests {
     mod continuation {
         use super::*;
         use crate::test_utils::{encode_http_response, MockReplica, TestCertifier};
+        use candid::Func;
         use ic_certification::{labeled, leaf};
         use ic_http_certification::{
             DefaultCelBuilder, DefaultCelExpression, DefaultResponseCertification,
         };
+        use ic_utils::interfaces::http_request::{CallbackStrategy, HttpRequestStreamingCallback};
+        use std::marker::PhantomData;
         use std::sync::atomic::Ordering;
 
         const CONTENT_RANGE: &str = "bytes 3-5/6";
@@ -1293,8 +1457,27 @@ mod tests {
             skip_verification: bool,
             representation: Vec<(String, String)>,
         ) -> (Vec<Result<Bytes, AgentError>>, usize) {
-            let chunk = encode_http_response(&chunk);
-            let replica = MockReplica::new(move |_| chunk.clone());
+            let reply = encode_http_response(&chunk);
+            stream_continuation_reply(
+                certifier,
+                canister_id,
+                reply,
+                skip_verification,
+                representation,
+            )
+            .await
+        }
+
+        /// Streams the second half of a 6-byte asset, for which the replica answers with the
+        /// candid-encoded `reply`, after a first half that belongs to `representation`.
+        async fn stream_continuation_reply(
+            certifier: &TestCertifier,
+            canister_id: Principal,
+            reply: Vec<u8>,
+            skip_verification: bool,
+            representation: Vec<(String, String)>,
+        ) -> (Vec<Result<Bytes, AgentError>>, usize) {
+            let replica = MockReplica::new(move |_| reply.clone());
 
             let stream_state = StreamState {
                 http_request: HttpRequest::get("/some_file").build(),
@@ -1460,6 +1643,51 @@ mod tests {
                 let (chunks, calls) = stream_continuation(206, certification, false).await;
 
                 assert_rejected(&chunks, "uncertified Content-Range header");
+                assert_eq!(calls, 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_continuation_with_too_large_token() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            // A streaming token of a million values that take no bytes on the wire.
+            let reply = Encode!(
+                &AgentResponse::<Vec<()>, HttpRequestStreamingCallback<Vec<()>>> {
+                    status_code: 206,
+                    headers: content_range_headers(CONTENT_RANGE),
+                    body: vec![4, 5, 6],
+                    streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                        callback: HttpRequestStreamingCallback(
+                            Func {
+                                principal: canister_id,
+                                method: "callback".to_string(),
+                            },
+                            PhantomData,
+                        ),
+                        token: vec![(); 1_000_000],
+                    })),
+                    upgrade: None,
+                }
+            )
+            .unwrap();
+            assert!(reply.len() < 200);
+
+            for skip_verification in [true, false] {
+                let (chunks, calls) = stream_continuation_reply(
+                    &certifier,
+                    canister_id,
+                    reply.clone(),
+                    skip_verification,
+                    vec![],
+                )
+                .await;
+
+                // The reply is rejected while it is decoded, not for its streaming strategy.
+                assert_matches!(&chunks[..], [Ok(first), Err(e)]
+                    if first[..] == [1, 2, 3]
+                        && format!("{e:?}").contains("Skipping cost exceeds the limit"),
+                    "{chunks:?}");
                 assert_eq!(calls, 1);
             }
         }

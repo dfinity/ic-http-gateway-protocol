@@ -18,6 +18,8 @@ use ic_utils::interfaces::http_request::{
 };
 use ic_verify_bls_signature::PrivateKey;
 use sha2::{Digest, Sha256};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -361,4 +363,45 @@ impl HttpService for MockReplica {
             Ok(http::Response::new(Bytes::from(cbor_query_reply(&reply))))
         })
     }
+}
+
+/// Counts the bytes that each thread allocates, so that a test can bound the memory that
+/// decoding a reply takes (see [allocated_bytes]).
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_allocated_bytes(bytes: usize) {
+    // the count is not available while a thread is torn down
+    let _ =
+        ALLOCATED_BYTES.try_with(|allocated| allocated.set(allocated.get().wrapping_add(bytes)));
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_allocated_bytes(layout.size());
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_allocated_bytes(new_size.saturating_sub(layout.size()));
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Returns the result of `f` and the bytes that the current thread allocates while it runs,
+/// whether or not they are freed again.
+pub(crate) fn allocated_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCATED_BYTES.with(Cell::get);
+    let result = f();
+    (result, ALLOCATED_BYTES.with(Cell::get).wrapping_sub(before))
 }
