@@ -30,14 +30,20 @@ pub type AgentResponseAny = AgentResponse<Token, HttpRequestStreamingCallbackAny
 /// The most work that decoding the streaming token of one reply may take, as counted by
 /// [`DecoderConfig::set_skipping_quota`]: at least one unit per byte of the token's values on the
 /// wire and per value it holds, and more for the elements of vectors and the fields of records, so
-/// this also bounds the size of the decoded token. A reply to `http_request`,
-/// `http_request_update` or a streaming callback whose token, together with any other value of no
-/// fixed type in it, such as the callback, needs more is rejected while it is decoded, before the
-/// token is built. The tokens of asset canisters, small records, need a few hundred.
+/// this also bounds the size of the decoded token.
+///
+/// The quota is shared by all the values of a reply that have no fixed type: the token, the
+/// streaming callback, and any field that is not part of the interface, which is skipped. A reply
+/// to `http_request`, `http_request_update` or a streaming callback that needs more for them is
+/// rejected while it is decoded, before the token is built. This applies whether or not the
+/// reply has a streaming strategy: one with an unknown field of 10 kB is rejected, for instance.
+/// The status code, headers and body have a fixed type and are not counted. The tokens of asset
+/// canisters, small records, need a few hundred.
 pub const MAX_STREAMING_TOKEN_DECODING_COST: usize = 10_000;
 
 /// Decodes the reply of `http_request`, `http_request_update` or a streaming callback, limiting
-/// the work spent on its streaming token to [`MAX_STREAMING_TOKEN_DECODING_COST`].
+/// the work spent on its streaming token, and on its other values of no fixed type, to
+/// [`MAX_STREAMING_TOKEN_DECODING_COST`].
 pub(crate) fn decode_reply<T: for<'a> ArgumentDecoder<'a>>(bytes: &[u8]) -> Result<T, AgentError> {
     let mut config = DecoderConfig::new();
     config.set_skipping_quota(MAX_STREAMING_TOKEN_DECODING_COST);
@@ -662,6 +668,36 @@ mod tests {
         let (response,) = decode_reply::<(StreamingCallbackHttpResponse,)>(&reply).unwrap();
         assert_eq!(response.body, b"chunk");
         assert!(response.token.is_some());
+    }
+
+    #[test]
+    fn should_count_fields_that_are_not_part_of_the_interface() {
+        #[derive(CandidType)]
+        struct ReplyWithExtraField {
+            status_code: u16,
+            headers: Vec<HeaderField<'static>>,
+            body: Vec<u8>,
+            extra: Vec<u8>,
+        }
+        let reply = |extra_length| {
+            Encode!(&ReplyWithExtraField {
+                status_code: 200,
+                headers: vec![],
+                body: vec![0; 3 * MAX_STREAMING_TOKEN_DECODING_COST],
+                extra: vec![0; extra_length],
+            })
+            .unwrap()
+        };
+
+        // The body, which has a fixed type, is not counted, whatever its size.
+        let (response,) = decode_reply::<(AgentResponseAny,)>(&reply(100)).unwrap();
+        assert_eq!(response.body.len(), 3 * MAX_STREAMING_TOKEN_DECODING_COST);
+        assert!(response.streaming_strategy.is_none());
+
+        assert_matches!(
+            decode_reply::<(AgentResponseAny,)>(&reply(MAX_STREAMING_TOKEN_DECODING_COST)),
+            Err(e) if format!("{e:?}").contains("Skipping cost exceeds the limit")
+        );
     }
 
     #[test]

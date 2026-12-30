@@ -53,9 +53,10 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// chunk, are collected in memory for each such response, and verifying the collected body
     /// takes a copy of it. Besides, each response with a callback streaming strategy keeps one
     /// streaming token, whatever the limit, for as long as its body is collected or streamed. A
-    /// reply whose token takes more than
-    /// [`MAX_STREAMING_TOKEN_DECODING_COST`](crate::MAX_STREAMING_TOKEN_DECODING_COST) to decode is
-    /// rejected, which bounds the token's size.
+    /// reply whose token, together with any field that is not part of the interface, takes more
+    /// than [`MAX_STREAMING_TOKEN_DECODING_COST`](crate::MAX_STREAMING_TOKEN_DECODING_COST) to
+    /// decode is rejected, which bounds the token's size. This holds for every reply, with or
+    /// without a streaming strategy.
     ///
     /// If not set (the default), streamed bodies are not collected and are streamed without
     /// verification.
