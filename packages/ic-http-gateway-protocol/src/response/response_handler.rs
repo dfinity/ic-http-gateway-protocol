@@ -44,9 +44,14 @@ pub const MAX_STREAMING_TOKEN_DECODING_COST: usize = 10_000;
 /// Decodes the reply of `http_request`, `http_request_update` or a streaming callback, limiting
 /// the work spent on its streaming token, and on its other values of no fixed type, to
 /// [`MAX_STREAMING_TOKEN_DECODING_COST`].
+///
+/// The error for a reply that cannot be decoded does not include the reply: by default, it would
+/// come with a hex dump of all of it, twice its size, which would be kept with the error and
+/// copied into the error response.
 pub(crate) fn decode_reply<T: for<'a> ArgumentDecoder<'a>>(bytes: &[u8]) -> Result<T, AgentError> {
     let mut config = DecoderConfig::new();
     config.set_skipping_quota(MAX_STREAMING_TOKEN_DECODING_COST);
+    config.set_full_error_message(false);
     decode_args_with_config(bytes, &config).map_err(|e| AgentError::CandidError(Box::new(e)))
 }
 
@@ -756,6 +761,27 @@ mod tests {
             decode_reply::<(AgentResponseAny,)>(&reply(MAX_STREAMING_TOKEN_DECODING_COST)),
             Err(e) if format!("{e:?}").contains("Skipping cost exceeds the limit")
         );
+    }
+
+    #[test]
+    fn should_not_include_reply_in_decoding_error() {
+        const BODY_LENGTH: usize = 100_000;
+        // a reply with a large body that is rejected for its token
+        let oversized_token = Encode!(&StreamingCallbackHttpResponse {
+            body: vec![0xab; BODY_LENGTH],
+            token: Some(vec![(); 1_000_000]),
+        })
+        .unwrap();
+        // and one that is not a reply at all
+        let malformed = [b"DIDL".to_vec(), vec![0xab; BODY_LENGTH]].concat();
+
+        for reply in [oversized_token, malformed] {
+            assert!(reply.len() > BODY_LENGTH);
+            let error = decode_reply::<(StreamingCallbackHttpResponse,)>(&reply).unwrap_err();
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(text.len() < 2_000, "error of {} bytes", text.len());
+            }
+        }
     }
 
     #[test]
