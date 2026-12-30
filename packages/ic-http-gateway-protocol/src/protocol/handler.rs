@@ -78,7 +78,6 @@ fn convert_request(request: CanisterRequest) -> HttpGatewayResult<HttpRequest<'s
                             .to_str()
                             .map_err(|_| HttpGatewayError::HeaderValueParsingError {
                                 header_name: name.to_string(),
-                                header_value: String::from_utf8_lossy(value.as_bytes()).to_string(),
                             })?
                             .to_string(),
                     ))
@@ -672,6 +671,47 @@ mod tests {
                 .with_body(b"body".to_vec())
                 .build()
         );
+    }
+
+    #[tokio::test]
+    async fn test_invalid_header_value_is_not_echoed() {
+        let request = Request::builder()
+            .uri("/")
+            .header("Cookie", "session=s3cr3t; x=caf\u{e9}".as_bytes())
+            .body(Bytes::new())
+            .unwrap();
+
+        let error = convert_request(request.clone()).unwrap_err();
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains("cookie"), "{text}");
+            assert!(!text.contains("s3cr3t") && !text.contains("caf"), "{text}");
+        }
+
+        let agent = Agent::builder()
+            .with_url("http://localhost")
+            .build()
+            .unwrap();
+        let response = process_request(
+            &agent,
+            request,
+            Principal::anonymous(),
+            false,
+            None,
+            None,
+            MIN_VERIFICATION_VERSION,
+        )
+        .await;
+        assert_eq!(response.canister_response.status(), StatusCode::BAD_REQUEST);
+        let body = response
+            .canister_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("cookie"), "{body}");
+        assert!(!body.contains("s3cr3t") && !body.contains("caf"), "{body}");
     }
 
     #[tokio::test]
