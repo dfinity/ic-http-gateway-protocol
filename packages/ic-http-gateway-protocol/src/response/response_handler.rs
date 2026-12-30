@@ -787,6 +787,53 @@ mod tests {
     }
 
     #[test]
+    fn should_not_copy_remaining_arguments_for_each_option_of_token() {
+        use crate::test_utils::allocated_bytes;
+        use ic_utils::interfaces::http_request::{CallbackStrategy, HttpRequestStreamingCallback};
+
+        /// Options nested in each other.
+        #[derive(CandidType)]
+        struct Nested(Option<Box<Nested>>);
+        const DEPTH: usize = 100;
+        const ARGUMENTS: usize = 100_000;
+
+        let mut token = Nested(None);
+        for _ in 0..DEPTH {
+            token = Nested(Some(Box::new(token)));
+        }
+        let response = AgentResponse::<Nested, HttpRequestStreamingCallback<Nested>> {
+            status_code: 200,
+            headers: vec![],
+            body: vec![],
+            streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                callback: HttpRequestStreamingCallback(
+                    candid::Func {
+                        principal: Principal::anonymous(),
+                        method: "callback".to_string(),
+                    },
+                    std::marker::PhantomData,
+                ),
+                token,
+            })),
+            upgrade: None,
+        };
+        // The reply has many more arguments, which take one byte each: candid 0.10.35 copied
+        // the list of the arguments left to decode for each option that it decoded.
+        let mut builder = candid::ser::IDLBuilder::new();
+        builder.arg(&response).unwrap();
+        for _ in 0..ARGUMENTS {
+            builder.arg(&()).unwrap();
+        }
+        let reply = builder.serialize_to_vec().unwrap();
+        assert!(reply.len() < 2 * ARGUMENTS);
+
+        let (_, allocated) = allocated_bytes(|| decode_reply::<(AgentResponseAny,)>(&reply));
+
+        // at most one list of the arguments, not one for each option: that took 174 MB
+        assert!(allocated < 20_000_000, "allocated {allocated} bytes");
+    }
+
+    #[test]
     fn should_not_decode_token_with_many_values_of_no_size() {
         // a million values that take no bytes on the wire
         let reply = Encode!(&StreamingCallbackHttpResponse {
