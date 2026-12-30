@@ -116,7 +116,9 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// with a version below this one is rejected with an error response. Whatever this setting,
     /// a response verified with a lower version than requested is only accepted if the certified
     /// `supported_certificate_versions` metadata of the canister is absent, or lists no higher
-    /// version that is supported.
+    /// version that is supported. A canister that can be verified with a higher version without
+    /// listing it there is not protected by this check: set the lowest accepted version here to
+    /// refuse lower ones whatever the metadata.
     ///
     /// This setting only constrains the responses that are verified: it does not require a
     /// response to be verified. A response whose body is streamed without verification, as every

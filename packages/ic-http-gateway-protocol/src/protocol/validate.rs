@@ -22,7 +22,9 @@ const SUPPORTED_CERTIFICATE_VERSIONS: &str = "supported_certificate_versions";
 ///
 /// Responses are requested with [MAX_VERIFICATION_VERSION], but the version that is used is the
 /// one the response claims, so a response verified with a lower version is only accepted if the
-/// certified metadata of the canister shows that it does not support a higher one.
+/// certified metadata of the canister does not list a higher one. This only protects canisters
+/// that list the versions they support in that metadata: its absence proves nothing about the
+/// canister, it is only what a canister that predates the metadata looks like.
 ///
 /// The certificate of the metadata only has to be as recent as the agent requires certificates to
 /// be, like the certificate of the response. Until the certificates from before a canister starts
@@ -103,10 +105,10 @@ pub(crate) fn check_certificate_expression_header(
     Ok(())
 }
 
-/// Fails unless the certified `supported_certificate_versions` metadata of the canister shows
-/// that it supports no version above `version` that could have been used instead.
-/// Only a certified absence of the metadata means that the canister supports version 1 only:
-/// a lookup that fails for any other reason fails the verification.
+/// Fails if the certified `supported_certificate_versions` metadata of the canister lists a
+/// version above `version` that could have been used instead.
+/// A certified absence of the metadata is taken for a canister that lists no version, and is
+/// accepted with version 1. A lookup that fails for any other reason fails the verification.
 async fn check_no_higher_version_supported(
     agent: &Agent,
     canister_id: &Principal,
