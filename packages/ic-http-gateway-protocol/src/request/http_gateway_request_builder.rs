@@ -136,7 +136,8 @@ impl<'a> HttpGatewayRequestBuilder<'a> {
     /// 2, but its status code, headers and body are not certified. It is returned as the
     /// canister sent it, and is told apart by the `no_certification` in its
     /// `IC-CertificateExpression` header, which is certified. A response with more than one such
-    /// header is rejected, so the one that is returned is the one that was verified.
+    /// header, or whose `Connection` header would have it removed, is rejected, so the response
+    /// is returned with the one that was verified.
     pub fn set_min_verification_version(&mut self, min_verification_version: u8) -> &mut Self {
         self.min_verification_version = min_verification_version;
 

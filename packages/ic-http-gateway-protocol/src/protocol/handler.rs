@@ -1,4 +1,4 @@
-use super::validate;
+use super::{check_certificate_expression_header, validate};
 use crate::{
     get_206_stream_response_body_and_total_length, get_206_trusted_headers,
     get_body_and_streaming_body_with_callback_limit, is_content_range_trusted, AgentResponseAny,
@@ -479,6 +479,26 @@ async fn process_request_unframed(
     } else {
         agent_response
     };
+
+    // The `IC-CertificateExpression` header that is returned with the response must be the one
+    // that it is verified with, whichever way its body is served.
+    if !skip_verification {
+        if let Err(e) = check_certificate_expression_header(&agent_response.headers) {
+            return HttpGatewayResponse {
+                canister_response: create_err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Response verification failed: {}", e),
+                ),
+                metadata: HttpGatewayResponseMetadata {
+                    upgraded_to_update_call: is_update_call,
+                    response_verification_version: None,
+                    streamed_with_unverified_callbacks: false,
+                    streaming_callbacks: streaming_callbacks.clone(),
+                    internal_error: Some(e.into()),
+                },
+            };
+        }
+    }
 
     // Only the update call reply itself is certified. Streaming callbacks are fetched with
     // uncertified query calls, so they can never be verified. The body of such a response is
@@ -1737,6 +1757,61 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_reject_streamed_response_with_ambiguous_certificate_expression() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let root_key = TestCertifier::new(canister_id).root_key();
+            let expression = |value: &str| {
+                (
+                    CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                    value.to_string(),
+                )
+            };
+            // several headers, or one that the response would be returned without
+            let ambiguous_headers = [
+                vec![expression("first"), expression("second")],
+                vec![
+                    expression("only"),
+                    (
+                        "Connection".to_string(),
+                        "close, ic-certificateexpression".to_string(),
+                    ),
+                ],
+            ];
+            for headers in ambiguous_headers {
+                // the response to the query, and the reply of an update call
+                for upgrade in [false, true] {
+                    let new_replica = || {
+                        Arc::new(MockReplica {
+                            callback_principal: canister_id,
+                            callbacks_with_token: 2,
+                            callback_calls: AtomicUsize::new(0),
+                            status_code: 200,
+                            headers: headers.clone(),
+                            streaming: true,
+                            upgrade,
+                            update_calls: AtomicUsize::new(0),
+                        })
+                    };
+
+                    let replica = new_replica();
+                    let response =
+                        send_request(&replica, canister_id, Some(root_key.clone()), false, None)
+                            .await;
+                    assert_rejected(&response);
+                    assert_eq!(response.metadata.upgraded_to_update_call, upgrade);
+                    assert_eq!(replica.callback_calls.load(Ordering::SeqCst), 0);
+
+                    // nothing is checked if verification is skipped
+                    let replica = new_replica();
+                    let response =
+                        send_request(&replica, canister_id, Some(root_key.clone()), true, None)
+                            .await;
+                    assert_streamed_unverified(&response, StatusCode::OK);
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn should_stream_unverified_body_if_verification_is_skipped() {
             let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
 
@@ -2598,6 +2673,40 @@ mod tests {
                     &response.metadata.internal_error,
                     Some(HttpGatewayError::AgentError(e))
                         if e.to_string().contains("multiple IC-CertificateExpression headers")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_reject_certified_skip_whose_certificate_expression_is_nominated() {
+            let canister_id = Principal::from_slice(&[1, 2, 3, 4]);
+            let certifier = TestCertifier::new(canister_id);
+            let request = HttpRequest::get("/").build();
+            for connection in [
+                "IC-CertificateExpression",
+                "close , ic-certificateexpression",
+            ] {
+                let mut response = HttpResponse::builder()
+                    .with_status_code(StatusCode::IM_A_TEAPOT)
+                    .with_body(b"uncertified".to_vec())
+                    .build();
+                certifier.certify_v2(&request, &mut response, &DefaultCelExpression::Skip);
+                // The response would be returned without the header that tells that
+                // verification is skipped for it.
+                response.add_header(("Connection".to_string(), connection.to_string()));
+                let reply = encode_http_response(&response);
+                let replica = MockReplica::new(move |_| reply.clone());
+                let agent = replica.agent(certifier.root_key());
+                let request = Request::builder().uri("/").body(Bytes::new()).unwrap();
+
+                let response =
+                    process_request(&agent, request, canister_id, false, None, None, 2).await;
+
+                assert_rejected(&response);
+                assert_matches::assert_matches!(
+                    &response.metadata.internal_error,
+                    Some(HttpGatewayError::AgentError(e))
+                        if e.to_string().contains("nominated by the Connection header")
                 );
             }
         }

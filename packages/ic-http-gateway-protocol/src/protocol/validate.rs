@@ -9,6 +9,7 @@ use ic_response_verification::{
     types::VerificationInfo, verify_request_response_pair, ResponseVerificationError,
     MAX_VERIFICATION_VERSION,
 };
+use ic_utils::interfaces::http_request::HeaderField;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CERT_TIME_OFFSET_NS: u128 = 300_000_000_000;
@@ -27,10 +28,6 @@ const SUPPORTED_CERTIFICATE_VERSIONS: &str = "supported_certificate_versions";
 /// be, like the certificate of the response. Until the certificates from before a canister starts
 /// to support a higher version have expired, a replica can still answer with a response and the
 /// metadata from before, as it can with any state that is that recent.
-///
-/// A response with more than one `IC-CertificateExpression` header is rejected: verification
-/// uses the last one, so a header in front of it could pass off a response for which the canister
-/// certifiably skips verification as a certified one to whoever reads the first one.
 pub async fn validate(
     agent: &Agent,
     canister_id: &Principal,
@@ -44,18 +41,6 @@ pub async fn validate(
         // Canisters don't have to provide certified variables
         // This should change in the future, grandfathering in current implementations
         return Ok(None);
-    }
-
-    let certificate_expressions = response
-        .headers()
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME))
-        .count();
-    if certificate_expressions > 1 {
-        return Err(AgentError::InvalidHttpResponse(format!(
-            "multiple {CERTIFICATE_EXPRESSION_HEADER_NAME} headers in response"
-        ))
-        .into());
     }
 
     let ic_public_key = agent.read_root_key();
@@ -77,6 +62,45 @@ pub async fn validate(
         .await?;
     }
     Ok(Some(verification_info))
+}
+
+/// Fails unless the `IC-CertificateExpression` header that is returned with a response with
+/// `headers` is the one that the response is verified with. This header tells a response for
+/// which the canister certifiably skips verification, whose status code, headers and body are
+/// not certified, from a certified one.
+///
+/// Verification uses the last such header, so a response with more than one is rejected: whoever
+/// reads the first one could take another expression for the one that was verified. So is a
+/// response whose `Connection` header nominates the header, which would remove it from the
+/// response that is returned.
+pub(crate) fn check_certificate_expression_header(
+    headers: &[HeaderField],
+) -> Result<(), AgentError> {
+    let is_certificate_expression = |name: &str| {
+        name.trim()
+            .eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME)
+    };
+    let certificate_expressions = headers
+        .iter()
+        .filter(|HeaderField(name, _)| is_certificate_expression(name))
+        .count();
+    if certificate_expressions > 1 {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "multiple {CERTIFICATE_EXPRESSION_HEADER_NAME} headers in response"
+        )));
+    }
+    let is_nominated = headers
+        .iter()
+        .filter(|HeaderField(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|HeaderField(_, value)| value.split(','))
+        .any(is_certificate_expression);
+    if is_nominated {
+        return Err(AgentError::InvalidHttpResponse(format!(
+            "{CERTIFICATE_EXPRESSION_HEADER_NAME} header nominated by the Connection header of \
+            the response"
+        )));
+    }
+    Ok(())
 }
 
 /// Fails unless the certified `supported_certificate_versions` metadata of the canister shows
