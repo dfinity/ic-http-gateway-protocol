@@ -72,7 +72,9 @@ const HOP_BY_HOP_HEADERS: [&str; 7] = [
 ///
 /// A response that has no body on the wire gets an empty body, whichever HTTP server sends it.
 /// It keeps the length it states, e.g. that of a `GET` response, if it answers a `HEAD` request
-/// or has status 304. With status 1xx or 204, or 2xx in answer to a `CONNECT` request, it never
+/// or has status 304. One that answers a `HEAD` request without stating a length gets the length
+/// of the body that it came with, which an HTTP server would have stated for that body. With
+/// status 1xx or 204, or 2xx in answer to a `CONNECT` request, it never
 /// has a `Content-Length` header, which HTTP forbids for these responses (RFC 9110, section 8.6).
 /// Nor has it one with status 205, which must not have content either (section 15.3.6).
 fn frame_response(response: CanisterResponse, method: &Method) -> CanisterResponse {
@@ -116,13 +118,34 @@ fn frame_response(response: CanisterResponse, method: &Method) -> CanisterRespon
         && parts.status != StatusCode::NOT_MODIFIED;
 
     let body = match (body, content_length) {
-        _ if !has_body => {
+        // Not every HTTP server leaves out the body of such a response: an HTTP/2 server may
+        // send its frames. So the body is replaced with an empty one.
+        (body, content_length) if !has_body => {
             if content_length.is_none() || forbids_content_length {
                 parts.headers.remove(http_header::CONTENT_LENGTH);
             }
-            // Not every HTTP server leaves out the body of such a response: an HTTP/2 server may
-            // send its frames.
-            Either::Right(Full::default())
+            // The length of a response to a `HEAD` request or with status 304 is that of
+            // another response, with a body. An HTTP server may take the length of a response
+            // from its body, so the empty body must not make it state a length of zero.
+            let states_no_length = content_length.is_none() && !forbids_content_length;
+            match body {
+                Either::Right(body) => {
+                    // The response to a `GET` request would have the length of this body.
+                    let length = body.size_hint().lower();
+                    if states_no_length && method == Method::HEAD && length > 0 {
+                        parts.headers.insert(
+                            http_header::CONTENT_LENGTH,
+                            http_header::HeaderValue::from(length),
+                        );
+                    }
+                    Either::Right(Full::default())
+                }
+                // the length of a streamed body is not known: nor is that of the empty one
+                Either::Left(_) if states_no_length => {
+                    Either::Left(StreamBody::new(stream::empty().boxed()))
+                }
+                Either::Left(_) => Either::Right(Full::default()),
+            }
         }
         (Either::Right(body), _) => {
             if parts.headers.contains_key(http_header::CONTENT_LENGTH) {
@@ -2188,22 +2211,29 @@ mod tests {
 
         #[tokio::test]
         async fn should_keep_single_content_length_of_head_response() {
-            let inputs: [(&[&str], &[&str]); 5] = [
-                (&["11"], &["11"]),
-                (&["100"], &["100"]),
-                (&["abc"], &[]),
-                (&["11", "11"], &[]),
-                (&[], &[]),
+            // the Content-Length headers and the body of the response to a HEAD request, and
+            // the Content-Length headers expected: the single length that the response states,
+            // or else that of its body, unless it is empty
+            let inputs: [(&[&str], &[u8], &[&str]); 9] = [
+                (&["11"], BODY, &["11"]),
+                (&["100"], BODY, &["100"]),
+                (&["11"], b"", &["11"]),
+                (&["abc"], BODY, &["11"]),
+                (&["11", "11"], BODY, &["11"]),
+                (&[], BODY, &["11"]),
+                (&["abc"], b"", &[]),
+                (&["11", "11"], b"", &[]),
+                (&[], b"", &[]),
             ];
-            for (values, expected) in inputs {
+            for (values, body, expected) in inputs {
                 let headers = values
                     .iter()
                     .map(|value| ("content-length", *value))
                     .collect::<Vec<_>>();
-                let response = request(Method::HEAD, &headers, BODY, Certification::None).await;
+                let response = request(Method::HEAD, &headers, body, Certification::None).await;
 
                 let response = response.canister_response;
-                assert_eq!(content_lengths(&response), expected);
+                assert_eq!(content_lengths(&response), expected, "{values:?}");
                 assert_eq!(collect_body(response).await.unwrap(), "");
             }
         }
@@ -2358,6 +2388,35 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn should_not_give_known_length_of_zero_to_response_of_unknown_length() {
+            // An HTTP server may state the exact length of a body as the Content-Length of its
+            // response: the empty body that stands in for a streamed one must not have one.
+            let responses = [
+                (Method::HEAD, StatusCode::OK),
+                (Method::GET, StatusCode::NOT_MODIFIED),
+                (Method::HEAD, StatusCode::NOT_MODIFIED),
+            ];
+            for (method, status) in responses {
+                let response = with_status(streamed_response(&[], &[b"hello"]), status);
+
+                let response = frame_response(response, &method);
+
+                assert!(content_lengths(&response).is_empty());
+                assert_eq!(
+                    response.body().size_hint().exact(),
+                    None,
+                    "{method} {status}"
+                );
+                assert_eq!(collect_body(response).await.unwrap(), "");
+            }
+
+            // the length of a full body is known, and stated for a response to a HEAD request
+            let response = frame_response(full_response(&[], BODY), &Method::HEAD);
+            assert_eq!(content_lengths(&response), ["11"]);
+            assert_eq!(response.body().size_hint().exact(), Some(0));
+        }
+
+        #[tokio::test]
         async fn should_fail_stream_without_length_of_content_length() {
             let inputs: [(&str, &[&'static [u8]], bool); 5] = [
                 ("11", &[b"hello", b" world"], true),
@@ -2437,6 +2496,12 @@ mod tests {
         /// Sends `response` with an HTTP/1.1 server, and returns the bytes that a client
         /// receives until the connection is closed.
         async fn send_over_http1(response: CanisterResponse) -> Vec<u8> {
+            send_over_http1_in_answer_to(response, "GET").await
+        }
+
+        /// Sends `response` with an HTTP/1.1 server, in answer to a request with `method`, and
+        /// returns the bytes that a client receives until the connection is closed.
+        async fn send_over_http1_in_answer_to(response: CanisterResponse, method: &str) -> Vec<u8> {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2455,8 +2520,9 @@ mod tests {
             });
 
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-            let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-            client.write_all(request).await.unwrap();
+            let request =
+                format!("{method} / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
             let mut received = vec![];
             // the server may reset the connection of a response that fails
             let _ = client.read_to_end(&mut received).await;
@@ -2520,6 +2586,33 @@ mod tests {
                     "{content_length} {:?}",
                     String::from_utf8_lossy(&received)
                 );
+            }
+        }
+
+        #[tokio::test]
+        async fn should_send_length_of_get_response_in_http1_response_to_head_request() {
+            // (the response of the canister, the Content-Length header on the wire)
+            let inputs = [
+                (full_response(&[], BODY), Some("11")),
+                (full_response(&["11"], b""), Some("11")),
+                (
+                    streamed_response(&["11"], &[b"hello", b" world"]),
+                    Some("11"),
+                ),
+                // a body of unknown length: no length, rather than one of zero
+                (streamed_response(&[], &[b"hello", b" world"]), None),
+            ];
+            for (response, expected) in inputs {
+                let response = frame_response(response, &Method::HEAD);
+                let received = send_over_http1_in_answer_to(response, "HEAD").await;
+
+                let received = String::from_utf8(received).unwrap().to_lowercase();
+                let (head, body) = received.split_once("\r\n\r\n").unwrap();
+                assert_eq!(body, "", "{head}");
+                let content_length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "));
+                assert_eq!(content_length, expected, "{head}");
             }
         }
 
